@@ -11,16 +11,18 @@ public sealed class AuthService : IAuthService
 {
     private readonly SteamConnectionService _connection;
     private readonly IAccountSessionStorage _accountStorage;
+    private readonly SteamWebSession _webSession;
     private readonly ILogger<AuthService> _logger;
     private TaskCompletionSource<SteamUser.LoggedOnCallback>? _logonTcs;
 
     public bool IsLoggedIn => _connection.IsLoggedIn;
     public string? CurrentSteamId => _connection.SteamId?.Render();
 
-    public AuthService(SteamConnectionService connection, IAccountSessionStorage accountStorage, ILogger<AuthService> logger)
+    public AuthService(SteamConnectionService connection, IAccountSessionStorage accountStorage, SteamWebSession webSession, ILogger<AuthService> logger)
     {
         _connection = connection;
         _accountStorage = accountStorage;
+        _webSession = webSession;
         _logger = logger;
         _connection.LoggedOn += OnLoggedOn;
     }
@@ -58,6 +60,7 @@ public sealed class AuthService : IAuthService
             if (logonResult.Result == EResult.OK)
             {
                 _logger.LogInformation("Login successful for {Username}, SteamID: {SteamId}", pollResult.AccountName, _connection.SteamId);
+                _webSession.SetRefreshToken(pollResult.RefreshToken);
                 await SaveAccountSessionAsync(pollResult.AccountName, pollResult.RefreshToken);
                 return new AuthResult(AuthResultType.Success);
             }
@@ -114,6 +117,7 @@ public sealed class AuthService : IAuthService
             if (logonResult.Result == EResult.OK)
             {
                 _logger.LogInformation("QR login successful for {Username}, SteamID: {SteamId}", pollResult.AccountName, _connection.SteamId);
+                _webSession.SetRefreshToken(pollResult.RefreshToken);
                 await SaveAccountSessionAsync(pollResult.AccountName, pollResult.RefreshToken);
                 return new AuthResult(AuthResultType.Success);
             }
@@ -153,6 +157,7 @@ public sealed class AuthService : IAuthService
 
         if (result.Result == EResult.OK)
         {
+            _webSession.SetRefreshToken(refreshToken);
             await SaveAccountSessionAsync(accountName, refreshToken);
             return new AuthResult(AuthResultType.Success);
         }
@@ -168,6 +173,7 @@ public sealed class AuthService : IAuthService
 
     public Task LogoutAsync()
     {
+        _webSession.Clear();
         _connection.User.LogOff();
         _connection.Stop();
         return Task.CompletedTask;

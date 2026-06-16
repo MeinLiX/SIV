@@ -7,6 +7,7 @@ namespace SIV.Infrastructure.Steam.GC;
 public sealed class GCServiceFactory : IGCServiceFactory
 {
     private readonly SteamConnectionService _connection;
+    private readonly SteamWebSession _webSession;
     private readonly ILoggerFactory _loggerFactory;
     private readonly IEnumerable<IItemDefinitionProvider> _itemDefs;
     private readonly List<IGameDefinition> _games;
@@ -16,11 +17,13 @@ public sealed class GCServiceFactory : IGCServiceFactory
 
     public GCServiceFactory(
         SteamConnectionService connection,
+        SteamWebSession webSession,
         IEnumerable<IGameDefinition> games,
         ILoggerFactory loggerFactory,
         IEnumerable<IItemDefinitionProvider> itemDefs)
     {
         _connection = connection;
+        _webSession = webSession;
         _loggerFactory = loggerFactory;
         _itemDefs = itemDefs;
         _games = games.ToList();
@@ -46,7 +49,7 @@ public sealed class GCServiceFactory : IGCServiceFactory
 
         IGCService service = game.AppId switch
         {
-            CS2GameDefinition.CS2AppId => new CS2GCService(_connection, _loggerFactory.CreateLogger<CS2GCService>(), itemDef),
+            CS2GameDefinition.CS2AppId => new CS2GCService(_connection, _webSession, _loggerFactory.CreateLogger<CS2GCService>(), itemDef),
             _ => throw new NotSupportedException($"Game {game.AppId} is not supported")
         };
 

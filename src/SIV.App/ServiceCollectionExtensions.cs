@@ -32,10 +32,19 @@ public static class ServiceCollectionExtensions
         var logPath = Path.Combine(appDataPath, "logs", "siv-.log");
         Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
 
+#if DEBUG
+        Log.Logger = new LoggerConfiguration()
+            .MinimumLevel.Debug()
+            .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
+            .WriteTo.Debug(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
+            .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7)
+            .CreateLogger();
+#else
         Log.Logger = new LoggerConfiguration()
             .MinimumLevel.Error()
             .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7)
             .CreateLogger();
+#endif
 
         services.AddLogging(builder =>
         {
@@ -51,6 +60,7 @@ public static class ServiceCollectionExtensions
             .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(appDataPath, "keys")));
 
         services.AddSingleton<SteamConnectionService>();
+        services.AddSingleton<SteamWebSession>();
         services.AddSingleton<IAccountSessionStorage, AccountSessionStorage>();
         services.AddSingleton<IAuthService, AuthService>();
 
@@ -60,7 +70,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IInventoryService, InventoryService>();
 
         services.AddSingleton<IPriceRepository, PriceRepository>();
-        services.AddHttpClient<IPriceProvider, SteamMarketPriceProvider>();
+        services.AddSingleton<IPriceProvider, SteamMarketPriceProvider>();
         services.AddSingleton<IPricingService, PricingService>();
 
         var settingsService = new JsonSettingsService(appDataPath);

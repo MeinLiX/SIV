@@ -3,6 +3,7 @@ using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Entities;
 using SIV.Domain.Enums;
+using System.Net;
 
 namespace SIV.Infrastructure.Pricing;
 
@@ -13,12 +14,13 @@ public sealed class PricingService : IPricingService
     private readonly IAuthService _auth;
     private readonly ISettingsService _settings;
     private readonly ILogger<PricingService> _logger;
+    private readonly SemaphoreSlim _dbWriteLock = new(1, 1);
 
     private PriceFetchSession? _currentSession;
-    private DateTime _lastRequestTime = DateTime.MinValue;
     private uint _currentAppId;
 
     public event Action<PriceFetchProgress>? OnProgressChanged;
+    public event Action<PriceResult>? OnPriceFetched;
 
     public PricingService(
         IPriceRepository repo,
@@ -80,18 +82,18 @@ public sealed class PricingService : IPricingService
             _currentSession = session;
 
             var queueItems = new List<PriceFetchQueueItem>();
+            var cachedPrices = await _repo.GetPricesByNamesAsync(marketHashNames, ct);
+            var cachedByName = cachedPrices.ToDictionary(p => p.MarketHashName, StringComparer.OrdinalIgnoreCase);
             foreach (var name in marketHashNames)
             {
-                var cached = await _repo.GetPriceAsync(name, ct);
-                var status = cached is not null && (DateTime.UtcNow - cached.UpdatedAt) < cacheDuration
-                    ? FetchItemStatus.Fetched
-                    : FetchItemStatus.Pending;
+                var isFresh = cachedByName.TryGetValue(name, out var cached)
+                    && (DateTime.UtcNow - cached.UpdatedAt) < cacheDuration;
 
                 queueItems.Add(new PriceFetchQueueItem
                 {
                     SessionId = session.Id,
                     MarketHashName = name,
-                    Status = status
+                    Status = isFresh ? FetchItemStatus.Fetched : FetchItemStatus.Pending
                 });
             }
             await _repo.AddQueueItemsAsync(queueItems, ct);
@@ -105,92 +107,165 @@ public sealed class PricingService : IPricingService
 
     private async Task ProcessQueueAsync(PriceFetchSession session, CancellationToken ct)
     {
-        int consecutiveFailures = 0;
-        int maxFailures = _settings.PriceMaxConsecutiveFailures;
-        var retryDelay = TimeSpan.FromSeconds(_settings.PriceRetryDelaySeconds);
+        var maxRetries = Math.Max(1, _settings.PriceMaxConsecutiveFailures);
+        var concurrency = Math.Clamp(_settings.PriceMaxConcurrency, 1, 16);
+        var limiter = new AdaptiveRateLimiter(
+            initialDelayMs: Math.Clamp(_settings.PriceRequestDelayMs, 200, 2000),
+            minDelayMs: 200,
+            maxDelayMs: 8000);
 
-        while (!ct.IsCancellationRequested)
+        // Run the whole fetch off the UI thread; only progress notifications cross back.
+        await Task.Run(async () =>
         {
-            var batch = await _repo.GetPendingQueueItemsAsync(session.Id, 1, ct);
-            if (batch.Count == 0) break;
+            var fetched = await _repo.GetQueueCountByStatusAsync(session.Id, FetchItemStatus.Fetched, ct);
+            var failedLive = 0;
 
-            var item = batch[0];
-            var requestUrl = BuildRequestUrl(_currentAppId, item.MarketHashName);
-
-            try
+            const int maxPasses = 5;
+            for (var pass = 0; pass < maxPasses && !ct.IsCancellationRequested; pass++)
             {
-                await EnforceRequestDelayAsync(ct);
+                var pending = await _repo.GetPendingQueueItemsAsync(session.Id, int.MaxValue, ct);
+                if (pending.Count == 0)
+                    break;
 
-                var results = await _priceProvider.GetPricesAsync([item.MarketHashName], ct);
-                _lastRequestTime = DateTime.UtcNow;
-                var result = results.FirstOrDefault();
+                var successes = 0;
+                var throttles = 0;
 
-                if (result?.PriceUSD.HasValue == true)
-                {
-                    await _repo.UpsertPriceAsync(new Price
+                await Parallel.ForEachAsync(
+                    pending,
+                    new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = ct },
+                    async (item, token) =>
                     {
-                        MarketHashName = item.MarketHashName,
-                        PriceUSD = result.PriceUSD.Value,
-                        Source = result.Source ?? _priceProvider.SourceName,
-                        RequestUrl = requestUrl,
-                        UpdatedAt = DateTime.UtcNow
-                    }, ct);
-                    item.Status = FetchItemStatus.Fetched;
-                    consecutiveFailures = 0;
-                }
-                else
-                {
-                    item.RetryCount++;
-                    item.LastError = "No price returned";
-                    item.Status = item.RetryCount >= _settings.PriceMaxConsecutiveFailures
-                        ? FetchItemStatus.Failed : FetchItemStatus.Pending;
-                    consecutiveFailures++;
-                }
-            }
-            catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-            {
-                _logger.LogWarning("Rate limited during price fetch");
-                item.RetryCount++;
-                item.LastError = "Rate limited";
-                item.Status = FetchItemStatus.Pending;
-                consecutiveFailures++;
-                await Task.Delay(retryDelay, ct);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Error fetching price for {Name}", item.MarketHashName);
-                item.RetryCount++;
-                item.LastError = ex.Message;
-                item.Status = FetchItemStatus.Pending;
-                consecutiveFailures++;
-            }
+                        try
+                        {
+                            await limiter.WaitAsync(token);
 
-            await _repo.UpdateQueueItemAsync(item, ct);
+                            var results = await _priceProvider.GetPricesAsync([item.MarketHashName], token);
+                            var result = results.FirstOrDefault();
 
-            session.FetchedItems = await _repo.GetQueueCountByStatusAsync(session.Id, FetchItemStatus.Fetched, ct);
-            session.LastUpdatedAt = DateTime.UtcNow;
-            await _repo.UpdateSessionAsync(session, ct);
-            NotifyProgress(session);
+                            if (result?.PriceUSD is { } price)
+                            {
+                                await SavePriceAsync(item.MarketHashName, price, result.Source, token);
+                                item.Status = FetchItemStatus.Fetched;
+                                item.LastError = null;
+                                limiter.ReportSuccess();
+                                Interlocked.Increment(ref successes);
+                                OnPriceFetched?.Invoke(result with { UpdatedAt = DateTime.UtcNow });
+                                ReportProgress(session, Interlocked.Increment(ref fetched), Volatile.Read(ref failedLive));
+                            }
+                            else
+                            {
+                                item.RetryCount++;
+                                item.LastError = "No price returned";
+                                item.Status = item.RetryCount >= maxRetries ? FetchItemStatus.Failed : FetchItemStatus.Pending;
+                                if (item.Status == FetchItemStatus.Failed)
+                                    Interlocked.Increment(ref failedLive);
+                                limiter.ReportError();
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+                        {
+                            // Always retry rate-limited items; the limiter slows the whole batch down.
+                            item.RetryCount++;
+                            item.LastError = "Rate limited";
+                            item.Status = FetchItemStatus.Pending;
+                            limiter.ReportThrottled();
+                            Interlocked.Increment(ref throttles);
+                        }
+                        catch (Exception ex)
+                        {
+                            item.RetryCount++;
+                            item.LastError = ex.Message;
+                            item.Status = item.RetryCount >= maxRetries ? FetchItemStatus.Failed : FetchItemStatus.Pending;
+                            if (item.Status == FetchItemStatus.Failed)
+                                Interlocked.Increment(ref failedLive);
+                            limiter.ReportError();
+                            _logger.LogDebug(ex, "Error fetching price for {Name}", item.MarketHashName);
+                        }
 
-            if (consecutiveFailures >= maxFailures)
-            {
-                _logger.LogWarning("Stopping price fetch: {Count} consecutive failures", consecutiveFailures);
-                session.Status = SessionStatus.Failed;
-                session.LastUpdatedAt = DateTime.UtcNow;
-                await _repo.UpdateSessionAsync(session, ct);
-                NotifyProgress(session, $"Stopped: {consecutiveFailures} consecutive failures");
-                return;
+                        await UpdateQueueItemSafeAsync(item, token);
+                    });
+
+                await PersistSessionProgressAsync(session, fetched, ct);
+
+                // Nothing succeeded and nothing was merely rate-limited — another pass won't help.
+                if (successes == 0 && throttles == 0)
+                    break;
+
+                if (throttles > 0)
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(_settings.PriceRetryDelaySeconds, 1, 30)), ct);
             }
-
-            if (consecutiveFailures > 0)
-                await Task.Delay(retryDelay, ct);
-        }
+        }, ct);
 
         var failedCount = await _repo.GetQueueCountByStatusAsync(session.Id, FetchItemStatus.Failed, ct);
+        var fetchedCount = await _repo.GetQueueCountByStatusAsync(session.Id, FetchItemStatus.Fetched, ct);
+        session.FetchedItems = fetchedCount;
         session.Status = SessionStatus.Completed;
         session.LastUpdatedAt = DateTime.UtcNow;
-        await _repo.UpdateSessionAsync(session, ct);
-        NotifyProgress(session, failedCount > 0 ? $"{failedCount} items failed" : null);
+        await UpdateSessionSafeAsync(session, ct);
+        NotifyProgress(session, failedCount > 0 ? $"{failedCount} item(s) couldn't be priced" : null, failedCount);
+    }
+
+    private void ReportProgress(PriceFetchSession session, int fetched, int failed)
+    {
+        session.FetchedItems = fetched;
+        NotifyProgress(session, failed: failed);
+    }
+
+    private async Task SavePriceAsync(string marketHashName, decimal price, string? source, CancellationToken ct)
+    {
+        await _dbWriteLock.WaitAsync(ct);
+        try
+        {
+            await _repo.UpsertPriceAsync(new Price
+            {
+                MarketHashName = marketHashName,
+                PriceUSD = price,
+                Source = source ?? _priceProvider.SourceName,
+                RequestUrl = BuildRequestUrl(_currentAppId, marketHashName),
+                UpdatedAt = DateTime.UtcNow
+            }, ct);
+        }
+        finally
+        {
+            _dbWriteLock.Release();
+        }
+    }
+
+    private async Task UpdateQueueItemSafeAsync(PriceFetchQueueItem item, CancellationToken ct)
+    {
+        await _dbWriteLock.WaitAsync(ct);
+        try
+        {
+            await _repo.UpdateQueueItemAsync(item, ct);
+        }
+        finally
+        {
+            _dbWriteLock.Release();
+        }
+    }
+
+    private async Task UpdateSessionSafeAsync(PriceFetchSession session, CancellationToken ct)
+    {
+        await _dbWriteLock.WaitAsync(ct);
+        try
+        {
+            await _repo.UpdateSessionAsync(session, ct);
+        }
+        finally
+        {
+            _dbWriteLock.Release();
+        }
+    }
+
+    private async Task PersistSessionProgressAsync(PriceFetchSession session, int fetched, CancellationToken ct)
+    {
+        session.FetchedItems = fetched;
+        session.LastUpdatedAt = DateTime.UtcNow;
+        await UpdateSessionSafeAsync(session, ct);
     }
 
     public async Task<PriceFetchProgress> GetProgressAsync(CancellationToken ct = default)
@@ -248,25 +323,14 @@ public sealed class PricingService : IPricingService
 
         try
         {
-            await EnforceRequestDelayAsync(ct);
-
             var results = await _priceProvider.GetPricesAsync([marketHashName], ct);
-            _lastRequestTime = DateTime.UtcNow;
             var result = results.FirstOrDefault();
 
             if (result is not null && result.PriceUSD.HasValue)
             {
-                var requestUrl = BuildRequestUrl(_currentAppId, marketHashName);
                 var now = DateTime.UtcNow;
-                await _repo.UpsertPriceAsync(new Price
-                {
-                    MarketHashName = marketHashName,
-                    PriceUSD = result.PriceUSD.Value,
-                    Source = result.Source ?? _priceProvider.SourceName,
-                    RequestUrl = requestUrl,
-                    UpdatedAt = now
-                }, ct);
-                return new PriceResult(marketHashName, result.PriceUSD, result.Source, now);
+                await SavePriceAsync(marketHashName, result.PriceUSD.Value, result.Source, ct);
+                return result with { UpdatedAt = now };
             }
             return result;
         }
@@ -292,23 +356,15 @@ public sealed class PricingService : IPricingService
             .ToList();
     }
 
-    private async Task EnforceRequestDelayAsync(CancellationToken ct)
-    {
-        var delay = TimeSpan.FromMilliseconds(_settings.PriceRequestDelayMs);
-        var elapsed = DateTime.UtcNow - _lastRequestTime;
-        if (elapsed < delay)
-            await Task.Delay(delay - elapsed, ct);
-    }
-
     private static string BuildRequestUrl(uint appId, string marketHashName)
     {
         var encoded = Uri.EscapeDataString(marketHashName);
-        return $"https://steamcommunity.com/market/priceoverview/?appid={appId}&currency=1&market_hash_name={encoded}";
+        return $"https://steamcommunity.com/market/listings/{appId}/{encoded}/render/?start=0&count=10&currency=1";
     }
 
-    private void NotifyProgress(PriceFetchSession session, string? message = null)
+    private void NotifyProgress(PriceFetchSession session, string? message = null, int failed = 0)
     {
         OnProgressChanged?.Invoke(new PriceFetchProgress(
-            session.TotalItems, session.FetchedItems, 0, session.Status, message));
+            session.TotalItems, session.FetchedItems, failed, session.Status, message));
     }
 }

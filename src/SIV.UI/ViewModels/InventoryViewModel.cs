@@ -16,8 +16,10 @@ public partial class InventoryViewModel : ViewModelBase
     private readonly INavigationService _navigation;
     private readonly ISettingsService _settingsService;
     private readonly uint _appId;
+    private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
     private bool _shouldAutoLoadOnActivate;
     private IReadOnlyList<InventoryItem> _allItems = [];
+    private CancellationTokenSource? _pricingCts;
 
     public Action<CasketDetailViewModel>? ShowCasketDialog { get; set; }
 
@@ -61,6 +63,17 @@ public partial class InventoryViewModel : ViewModelBase
     private int _pricingTotal;
 
     [ObservableProperty]
+    private int _pricingFailed;
+
+    public string PricingStatusText =>
+        PricingTotal > 0 ? $"{PricingProgress} / {PricingTotal}" : string.Empty;
+
+    public string PricingTooltipText =>
+        PricingTotal > 0
+            ? $"Fetching prices\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingProgress - PricingFailed)} remaining"
+            : string.Empty;
+
+    [ObservableProperty]
     private bool _hasLoadedOnce;
 
     [ObservableProperty]
@@ -89,6 +102,7 @@ public partial class InventoryViewModel : ViewModelBase
         _shouldAutoLoadOnActivate = autoLoadOnActivate;
 
         _pricingService.OnProgressChanged += progress => OnPricingProgress(progress);
+        _pricingService.OnPriceFetched += result => OnSinglePriceFetched(result);
         Sort.PropertyChanged += (_, _) => ApplyFilter();
         PropertyChanged += (_, e) =>
         {
@@ -164,12 +178,13 @@ public partial class InventoryViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private async Task FetchPricesAsync(CancellationToken ct)
+    private async Task FetchPricesAsync()
     {
         if (IsPricingRunning) return;
 
         IsPricingRunning = true;
         ErrorMessage = null;
+        _pricingCts = new CancellationTokenSource();
 
         try
         {
@@ -179,9 +194,9 @@ public partial class InventoryViewModel : ViewModelBase
                 .Distinct()
                 .ToList();
 
-            await _pricingService.StartPriceFetchAsync(_appId, marketNames, ct);
+            await _pricingService.StartPriceFetchAsync(_appId, marketNames, _pricingCts.Token);
 
-            await LoadCachedPricesAsync(ct);
+            await LoadCachedPricesAsync(_pricingCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -194,7 +209,15 @@ public partial class InventoryViewModel : ViewModelBase
         finally
         {
             IsPricingRunning = false;
+            _pricingCts?.Dispose();
+            _pricingCts = null;
         }
+    }
+
+    [RelayCommand]
+    private void CancelFetchPrices()
+    {
+        _pricingCts?.Cancel();
     }
 
     [RelayCommand]
@@ -549,8 +572,30 @@ public partial class InventoryViewModel : ViewModelBase
 
     private void OnPricingProgress(PriceFetchProgress progress)
     {
+        if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
+            _uiContext.Post(_ => ApplyPricingProgress(progress), null);
+        else
+            ApplyPricingProgress(progress);
+    }
+
+    private void OnSinglePriceFetched(PriceResult result)
+    {
+        if (result.PriceUSD is not { } price)
+            return;
+
+        if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
+            _uiContext.Post(_ => ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt), null);
+        else
+            ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt);
+    }
+
+    private void ApplyPricingProgress(PriceFetchProgress progress)
+    {
         PricingProgress = progress.FetchedItems;
         PricingTotal = progress.TotalItems;
+        PricingFailed = progress.FailedItems;
+        OnPropertyChanged(nameof(PricingStatusText));
+        OnPropertyChanged(nameof(PricingTooltipText));
         StatusText = $"Fetching prices: {progress.FetchedItems}/{progress.TotalItems}";
     }
 

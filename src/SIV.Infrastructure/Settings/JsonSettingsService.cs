@@ -10,7 +10,8 @@ public sealed class JsonSettingsService : ISettingsService
     private readonly string _filePath;
 
     public int PriceCacheDurationHours { get; set; } = 12;
-    public int PriceRequestDelayMs { get; set; } = 3500;
+    public int PriceRequestDelayMs { get; set; } = 400;
+    public int PriceMaxConcurrency { get; set; } = 4;
     public int PriceMaxConsecutiveFailures { get; set; } = 3;
     public int PriceRetryDelaySeconds { get; set; } = 10;
     public AppTheme Theme { get; set; } = AppTheme.Dark;
@@ -39,6 +40,7 @@ public sealed class JsonSettingsService : ISettingsService
         {
             PriceCacheDurationHours = PriceCacheDurationHours,
             PriceRequestDelayMs = PriceRequestDelayMs,
+            PriceMaxConcurrency = PriceMaxConcurrency,
             PriceMaxConsecutiveFailures = PriceMaxConsecutiveFailures,
             PriceRetryDelaySeconds = PriceRetryDelaySeconds,
             Theme = Theme,
@@ -61,6 +63,7 @@ public sealed class JsonSettingsService : ISettingsService
 
         PriceCacheDurationHours = data.PriceCacheDurationHours;
         PriceRequestDelayMs = data.PriceRequestDelayMs;
+        PriceMaxConcurrency = data.PriceMaxConcurrency;
         PriceMaxConsecutiveFailures = data.PriceMaxConsecutiveFailures;
         PriceRetryDelaySeconds = data.PriceRetryDelaySeconds;
         Theme = data.Theme;
@@ -73,7 +76,8 @@ public sealed class JsonSettingsService : ISettingsService
     private sealed class SettingsData
     {
         public int PriceCacheDurationHours { get; set; } = 12;
-        public int PriceRequestDelayMs { get; set; } = 3500;
+        public int PriceRequestDelayMs { get; set; } = 400;
+        public int PriceMaxConcurrency { get; set; } = 4;
         public int PriceMaxConsecutiveFailures { get; set; } = 3;
         public int PriceRetryDelaySeconds { get; set; } = 10;
         public AppTheme Theme { get; set; } = AppTheme.Dark;

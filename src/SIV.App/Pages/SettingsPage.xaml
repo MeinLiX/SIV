@@ -129,18 +129,27 @@
                                            Minimum="1" Maximum="168" SpinButtonPlacementMode="Compact" />
                             </controls:SettingsCard>
 
-                            <controls:SettingsCard Header="Request Delay (ms)"
-                                                   Description="Delay between price requests to Steam Market">
+                            <controls:SettingsCard Header="Minimum Request Delay (ms)"
+                                                   Description="Starting delay between Steam Market requests. The app speeds up automatically while requests succeed and backs off when Steam rate-limits.">
                                 <controls:SettingsCard.HeaderIcon>
                                     <FontIcon Glyph="&#xE916;" />
                                 </controls:SettingsCard.HeaderIcon>
                                 <NumberBox Value="{x:Bind ViewModel.PriceRequestDelayMs, Mode=TwoWay}"
-                                           Minimum="500" Maximum="30000" SpinButtonPlacementMode="Compact"
-                                           SmallChange="500" LargeChange="1000" />
+                                           Minimum="200" Maximum="30000" SpinButtonPlacementMode="Compact"
+                                           SmallChange="100" LargeChange="500" />
                             </controls:SettingsCard>
 
-                            <controls:SettingsCard Header="Max Consecutive Failures"
-                                                   Description="Stop fetching prices after this many consecutive failed requests">
+                            <controls:SettingsCard Header="Max Concurrent Requests"
+                                                   Description="How many price/icon requests run in parallel. Higher is faster but increases the chance of Steam rate-limiting your account.">
+                                <controls:SettingsCard.HeaderIcon>
+                                    <FontIcon Glyph="&#xE71D;" />
+                                </controls:SettingsCard.HeaderIcon>
+                                <NumberBox Value="{x:Bind ViewModel.PriceMaxConcurrency, Mode=TwoWay}"
+                                           Minimum="1" Maximum="16" SpinButtonPlacementMode="Compact" />
+                            </controls:SettingsCard>
+
+                            <controls:SettingsCard Header="Max Retries Per Item"
+                                                   Description="How many times a single item is retried before it is marked as failed. The overall fetch keeps running regardless.">
                                 <controls:SettingsCard.HeaderIcon>
                                     <FontIcon Glyph="&#xE7BA;" />
                                 </controls:SettingsCard.HeaderIcon>

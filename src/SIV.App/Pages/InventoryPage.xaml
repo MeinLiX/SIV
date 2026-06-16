@@ -288,6 +288,9 @@
             <AppBarButton Label="Fetch Prices" Icon="Shop"
                           Command="{x:Bind ViewModel.FetchPricesCommand}"
                           Visibility="{x:Bind ViewModel.HasLoadedOnce, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+            <AppBarButton Label="Cancel Fetching" Icon="Cancel"
+                          Command="{x:Bind ViewModel.CancelFetchPricesCommand}"
+                          Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
             <AppBarToggleButton Label="Group Items" Icon="Sort"
                                 IsChecked="{x:Bind ViewModel.IsGrouped, Mode=TwoWay}"
                                 Visibility="{x:Bind ViewModel.HasLoadedOnce, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
@@ -572,7 +575,7 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="24">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="16">
                     <TextBlock VerticalAlignment="Center">
                         <Run Text="Items: " FontWeight="SemiBold" />
                         <Run Text="{x:Bind ViewModel.PriceSummary.ItemCountDisplay, Mode=OneWay}" />
@@ -581,6 +584,17 @@
                         <Run Text="Priced: " FontWeight="SemiBold" />
                         <Run Text="{x:Bind ViewModel.PriceSummary.PricedItems, Mode=OneWay}" />
                     </TextBlock>
+
+                    <!-- Pricing progress — visible only while fetching -->
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"
+                                Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                        <ToolTipService.ToolTip>
+                            <ToolTip Content="{x:Bind ViewModel.PricingTooltipText, Mode=OneWay}" />
+                        </ToolTipService.ToolTip>
+                        <ProgressRing IsActive="True" Width="14" Height="14" />
+                        <TextBlock Text="{x:Bind ViewModel.PricingStatusText, Mode=OneWay}"
+                                   FontSize="12" VerticalAlignment="Center" Opacity="0.75" />
+                    </StackPanel>
                 </StackPanel>
 
                 <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16" FontWeight="Bold"

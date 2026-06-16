@@ -14,7 +14,10 @@ public sealed class IconCacheService : IIconCacheService
     private readonly ILogger<IconCacheService> _logger;
     private readonly ConcurrentDictionary<string, byte> _queued = new(StringComparer.OrdinalIgnoreCase);
     private readonly Channel<string> _channel = Channel.CreateUnbounded<string>(
-        new UnboundedChannelOptions { SingleReader = true });
+        new UnboundedChannelOptions { SingleReader = false });
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+
+    private const int DownloadConcurrency = 6;
 
     public bool IsEnabled => _settings.EnableIconCache;
 
@@ -23,7 +26,8 @@ public sealed class IconCacheService : IIconCacheService
         _cacheDir = Path.Combine(appDataPath, "cache_assets");
         _settings = settings;
         _logger = logger;
-        _ = ProcessDownloadsAsync();
+        for (var i = 0; i < DownloadConcurrency; i++)
+            _ = ProcessDownloadsAsync();
     }
 
     public string? GetCachedPath(string httpUrl)
@@ -52,8 +56,6 @@ public sealed class IconCacheService : IIconCacheService
 
     private async Task ProcessDownloadsAsync()
     {
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-
         await foreach (var url in _channel.Reader.ReadAllAsync())
         {
             var filePath = GetFilePath(url);
@@ -62,7 +64,7 @@ public sealed class IconCacheService : IIconCacheService
 
             try
             {
-                var bytes = await http.GetByteArrayAsync(url).ConfigureAwait(false);
+                var bytes = await _http.GetByteArrayAsync(url).ConfigureAwait(false);
                 if (bytes.Length == 0)
                     continue;
 

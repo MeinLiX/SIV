@@ -10,4 +10,5 @@ public interface IPricingService
     Task<PriceSummaryDto> GetSummaryAsync(IReadOnlyList<InventoryGroupDto> groups, CancellationToken ct = default);
     Task<IReadOnlyList<PriceResult>> LoadCachedPricesAsync(IReadOnlyList<string> marketHashNames, CancellationToken ct = default);
     event Action<PriceFetchProgress>? OnProgressChanged;
+    event Action<PriceResult>? OnPriceFetched;
 }

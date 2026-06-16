@@ -6,6 +6,7 @@ public interface ISettingsService
 {
     int PriceCacheDurationHours { get; set; }
     int PriceRequestDelayMs { get; set; }
+    int PriceMaxConcurrency { get; set; }
     int PriceMaxConsecutiveFailures { get; set; }
     int PriceRetryDelaySeconds { get; set; }
     AppTheme Theme { get; set; }

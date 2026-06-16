@@ -17,6 +17,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <StackPanel Grid.Row="0" Padding="16" Spacing="8">
@@ -26,6 +27,14 @@
                 <ToggleSwitch OnContent="Grouped" OffContent="List"
                               IsOn="{x:Bind ViewModel.IsGrouped, Mode=TwoWay}"
                               VerticalAlignment="Center" MinWidth="0" />
+                <Button Command="{x:Bind ViewModel.CancelFetchPricesCommand}"
+                        Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}"
+                        VerticalAlignment="Center" Padding="10,5">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE711;" FontSize="12" />
+                        <TextBlock Text="Cancel" FontSize="12" />
+                    </StackPanel>
+                </Button>
             </StackPanel>
             <TextBlock Opacity="0.7">
                 <Run Text="{x:Bind ViewModel.Items.Count, Mode=OneWay}" />
@@ -143,5 +152,21 @@
                 </DataTemplate>
             </ListView.ItemTemplate>
         </ListView>
+
+        <!-- Bottom bar: pricing progress, visible while fetching -->
+        <Border Grid.Row="2" Padding="16,10"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0"
+                Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+                <ToolTipService.ToolTip>
+                    <ToolTip Content="{x:Bind ViewModel.PricingTooltipText, Mode=OneWay}" />
+                </ToolTipService.ToolTip>
+                <ProgressRing IsActive="True" Width="14" Height="14" />
+                <TextBlock Text="{x:Bind ViewModel.PricingStatusText, Mode=OneWay}"
+                           FontSize="12" VerticalAlignment="Center" Opacity="0.75" />
+            </StackPanel>
+        </Border>
+
     </Grid>
 </Page>

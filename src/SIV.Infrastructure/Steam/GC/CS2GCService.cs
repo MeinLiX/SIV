@@ -32,6 +32,7 @@ public sealed class CS2GCService : IGCService
     private static readonly TimeSpan GcRequestTimeout = TimeSpan.FromSeconds(90);
 
     private readonly SteamConnectionService _connection;
+    private readonly SteamWebSession _webSession;
     private readonly ILogger<CS2GCService> _logger;
     private readonly IItemDefinitionProvider? _itemDefs;
     private TaskCompletionSource<List<CSOEconItem>>? _inventoryTcs;
@@ -43,9 +44,10 @@ public sealed class CS2GCService : IGCService
     public uint AppId => CS2GameDefinition.CS2AppId;
     public bool IsConnected { get; private set; }
 
-    public CS2GCService(SteamConnectionService connection, ILogger<CS2GCService> logger, IItemDefinitionProvider? itemDefs = null)
+    public CS2GCService(SteamConnectionService connection, SteamWebSession webSession, ILogger<CS2GCService> logger, IItemDefinitionProvider? itemDefs = null)
     {
         _connection = connection;
+        _webSession = webSession;
         _logger = logger;
         _itemDefs = itemDefs;
     }
@@ -1107,65 +1109,103 @@ public sealed class CS2GCService : IGCService
         if (_itemDefs is null || marketHashNames.Count == 0)
             return;
 
-        _logger.LogInformation("Fetching icons from Steam Market for {Count} items", marketHashNames.Count);
+        var pending = marketHashNames
+            .Where(mhn => !string.IsNullOrWhiteSpace(mhn) && _itemDefs.ResolveIconHash(mhn) is null)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        if (pending.Count == 0)
+            return;
 
-        foreach (var mhn in marketHashNames)
-        {
-            ct.ThrowIfCancellationRequested();
+        _logger.LogInformation("Fetching icons from Steam Market for {Count} items", pending.Count);
 
-            if (_itemDefs.ResolveIconHash(mhn) is not null)
-                continue;
+        await _webSession.EnsureAuthenticatedAsync(ct).ConfigureAwait(false);
 
-            try
+        await Parallel.ForEachAsync(
+            pending,
+            new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
+            async (mhn, token) =>
             {
-                var encodedMhn = Uri.EscapeDataString(mhn);
-                var url = $"https://steamcommunity.com/market/listings/{CS2GameDefinition.CS2AppId}/{encodedMhn}/render/?start=0&count=1&currency=1&language=english";
-
-                var json = await http.GetStringAsync(url, ct);
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-
-                if (!root.TryGetProperty("success", out var success) || !success.GetBoolean())
-                    continue;
-
-                if (!root.TryGetProperty("assets", out var assets)
-                    || assets.ValueKind != JsonValueKind.Object)
-                    continue;
-
-                string? iconUrl = null;
-
-                if (assets.TryGetProperty(CS2GameDefinition.CS2AppId.ToString(), out var app)
-                    && app.TryGetProperty("2", out var ctx))
+                try
                 {
-                    foreach (var prop in ctx.EnumerateObject())
+                    var iconUrl = await FetchMarketIconAsync(mhn, token).ConfigureAwait(false);
+                    if (!string.IsNullOrEmpty(iconUrl))
                     {
-                        iconUrl = prop.Value.TryGetProperty("icon_url_large", out var lg) ? lg.GetString() : null;
-                        iconUrl ??= prop.Value.TryGetProperty("icon_url", out var sm) ? sm.GetString() : null;
-                        if (!string.IsNullOrEmpty(iconUrl))
-                            break;
+                        _itemDefs.PopulateIconCache(
+                            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [mhn] = iconUrl });
+                        _logger.LogDebug("Resolved icon from market for '{MHN}'", mhn);
                     }
                 }
-
-                if (!string.IsNullOrEmpty(iconUrl))
+                catch (OperationCanceledException)
                 {
-                    _itemDefs.PopulateIconCache(
-                        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [mhn] = iconUrl });
-                    _logger.LogDebug("Resolved icon from market for '{MHN}'", mhn);
+                    throw;
                 }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Failed to fetch market icon for '{MHN}'", mhn);
+                }
+            }).ConfigureAwait(false);
+    }
 
-                await Task.Delay(500, ct);
-            }
-            catch (OperationCanceledException)
+    private async Task<string?> FetchMarketIconAsync(string mhn, CancellationToken ct)
+    {
+        var encoded = Uri.EscapeDataString(mhn);
+        var listingUrl = $"https://steamcommunity.com/market/listings/{CS2GameDefinition.CS2AppId}/{encoded}";
+        var renderUrl = $"{listingUrl}/render/?start=0&count=1&currency=1&language=english";
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, renderUrl);
+        request.Headers.TryAddWithoutValidation("Accept", "*/*");
+        request.Headers.TryAddWithoutValidation("Referer", listingUrl);
+        request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+
+        using var response = await _webSession.Client.SendAsync(request, ct).ConfigureAwait(false);
+        if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+            return null;
+        }
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+
+        // Steam returns HTML when auth cookies are invalid, there are no listings,
+        // or the request hits an age/login gate.
+        var trimmed = json.AsSpan().TrimStart();
+        if (trimmed.Length > 0 && trimmed[0] == '<')
+            return null;
+
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("success", out var success)
+            || !(success.ValueKind == JsonValueKind.True
+                 || (success.ValueKind == JsonValueKind.Number && success.TryGetInt32(out var s) && s == 1)))
+            return null;
+
+        if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Object)
+            return null;
+
+        if (assets.TryGetProperty(CS2GameDefinition.CS2AppId.ToString(), out var app)
+            && app.TryGetProperty("2", out var context)
+            && context.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in context.EnumerateObject())
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Failed to fetch market icon for '{MHN}'", mhn);
+                var icon = prop.Value.TryGetProperty("icon_url_large", out var lg) && lg.ValueKind == JsonValueKind.String
+                    ? lg.GetString()
+                    : null;
+                icon ??= prop.Value.TryGetProperty("icon_url", out var sm) && sm.ValueKind == JsonValueKind.String
+                    ? sm.GetString()
+                    : null;
+                if (!string.IsNullOrEmpty(icon))
+                    return icon;
             }
         }
+
+        return null;
     }
 
     private static ItemExterior GetExterior(float wear) => wear switch

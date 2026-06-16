@@ -19,6 +19,9 @@ public partial class SettingsViewModel : ViewModelBase
     private int _priceRequestDelayMs;
 
     [ObservableProperty]
+    private int _priceMaxConcurrency;
+
+    [ObservableProperty]
     private int _priceMaxConsecutiveFailures;
 
     [ObservableProperty]
@@ -78,6 +81,7 @@ public partial class SettingsViewModel : ViewModelBase
     {
         PriceCacheDurationHours = _settings.PriceCacheDurationHours;
         PriceRequestDelayMs = _settings.PriceRequestDelayMs;
+        PriceMaxConcurrency = _settings.PriceMaxConcurrency;
         PriceMaxConsecutiveFailures = _settings.PriceMaxConsecutiveFailures;
         PriceRetryDelaySeconds = _settings.PriceRetryDelaySeconds;
         SelectedThemeIndex = (int)_settings.Theme;
@@ -89,6 +93,7 @@ public partial class SettingsViewModel : ViewModelBase
 
     partial void OnPriceCacheDurationHoursChanged(int value) => HasChanges = true;
     partial void OnPriceRequestDelayMsChanged(int value) => HasChanges = true;
+    partial void OnPriceMaxConcurrencyChanged(int value) => HasChanges = true;
     partial void OnPriceMaxConsecutiveFailuresChanged(int value) => HasChanges = true;
     partial void OnPriceRetryDelaySecondsChanged(int value) => HasChanges = true;
     partial void OnSelectedThemeIndexChanged(int value) => HasChanges = true;
@@ -103,6 +108,7 @@ public partial class SettingsViewModel : ViewModelBase
     {
         _settings.PriceCacheDurationHours = PriceCacheDurationHours;
         _settings.PriceRequestDelayMs = PriceRequestDelayMs;
+        _settings.PriceMaxConcurrency = PriceMaxConcurrency;
         _settings.PriceMaxConsecutiveFailures = PriceMaxConsecutiveFailures;
         _settings.PriceRetryDelaySeconds = PriceRetryDelaySeconds;
         _settings.Theme = (AppTheme)SelectedThemeIndex;

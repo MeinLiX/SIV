@@ -18,6 +18,7 @@ public partial class CasketDetailViewModel : ViewModelBase
     private readonly uint _appId;
     private List<InventoryItemViewModel> _allItems = [];
     private List<InventoryGroupViewModel> _allGroups = [];
+    private CancellationTokenSource? _pricingCts;
 
     [ObservableProperty]
     private string _casketName = string.Empty;
@@ -59,6 +60,17 @@ public partial class CasketDetailViewModel : ViewModelBase
 
     [ObservableProperty]
     private int _pricingTotal;
+
+    [ObservableProperty]
+    private int _pricingFailed;
+
+    public string PricingStatusText =>
+        PricingTotal > 0 ? $"{PricingProgress} / {PricingTotal}" : string.Empty;
+
+    public string PricingTooltipText =>
+        PricingTotal > 0
+            ? $"Fetching prices\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingProgress - PricingFailed)} remaining"
+            : string.Empty;
 
     [ObservableProperty]
     private bool _isRefreshingStorage;
@@ -184,12 +196,13 @@ public partial class CasketDetailViewModel : ViewModelBase
     }
 
     [RelayCommand]
-    private async Task FetchPricesAsync(CancellationToken ct)
+    private async Task FetchPricesAsync()
     {
         if (_pricingService is null || IsPricingRunning) return;
 
         IsPricingRunning = true;
         ErrorMessage = null;
+        _pricingCts = new CancellationTokenSource();
 
         try
         {
@@ -201,15 +214,25 @@ public partial class CasketDetailViewModel : ViewModelBase
 
             PricingTotal = marketNames.Count;
             PricingProgress = 0;
+            PricingFailed = 0;
 
+            var failed = 0;
             foreach (var name in marketNames)
             {
-                ct.ThrowIfCancellationRequested();
-                var result = await _pricingService.FetchSinglePriceAsync(name, false, ct);
+                _pricingCts.Token.ThrowIfCancellationRequested();
+                var result = await _pricingService.FetchSinglePriceAsync(name, false, _pricingCts.Token);
                 PricingProgress++;
 
                 if (result?.PriceUSD is { } price)
                     ApplyPriceToAll(name, price, result.UpdatedAt);
+                else
+                {
+                    failed++;
+                    PricingFailed = failed;
+                }
+
+                OnPropertyChanged(nameof(PricingStatusText));
+                OnPropertyChanged(nameof(PricingTooltipText));
             }
         }
         catch (OperationCanceledException)
@@ -223,7 +246,15 @@ public partial class CasketDetailViewModel : ViewModelBase
         finally
         {
             IsPricingRunning = false;
+            _pricingCts?.Dispose();
+            _pricingCts = null;
         }
+    }
+
+    [RelayCommand]
+    private void CancelFetchPrices()
+    {
+        _pricingCts?.Cancel();
     }
 
     [RelayCommand]

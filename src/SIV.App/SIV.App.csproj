@@ -20,13 +20,16 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.260224002" />
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.7705" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.0-*" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.0-*" />
-    <PackageReference Include="Serilog.Extensions.Logging" Version="9.*" />
-    <PackageReference Include="Serilog.Sinks.File" Version="6.*" />
-    <PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" Version="8.*" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
+    <PackageReference Include="Serilog.Extensions.Logging" />
+    <PackageReference Include="Serilog.Sinks.File" />
+    <PackageReference Include="Serilog.Sinks.Console" />
+    <PackageReference Include="Serilog.Sinks.Debug" />
+    <PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" />
   </ItemGroup>
 
   <ItemGroup>
@@ -37,20 +40,14 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="..\..\dump\cs2\items_game.txt" Link="dump\cs2\items_game.txt"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\..\assets\games\cs2\cs2_main_icon.jpg" Link="Assets\games\cs2\cs2_main_icon.jpg"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\..\assets\app\siv_icon.ico" Link="Assets\app\siv_icon.ico"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\..\assets\app\siv_icon.png" Link="Assets\app\siv_icon.png"
-             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\dump\cs2\items_game.txt" Link="dump\cs2\items_game.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\assets\games\cs2\cs2_main_icon.jpg" Link="Assets\games\cs2\cs2_main_icon.jpg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\assets\app\siv_icon.ico" Link="Assets\app\siv_icon.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="..\..\assets\app\siv_icon.png" Link="Assets\app\siv_icon.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <Target Name="CopyAppPriToPublish" AfterTargets="Publish"
-          Condition="Exists('$(OutDir)$(AssemblyName).pri')">
-    <Copy SourceFiles="$(OutDir)$(AssemblyName).pri"
-          DestinationFolder="$(PublishDir)" />
+  <Target Name="CopyAppPriToPublish" AfterTargets="Publish" Condition="Exists('$(OutDir)$(AssemblyName).pri')">
+    <Copy SourceFiles="$(OutDir)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" />
   </Target>
 
 </Project>

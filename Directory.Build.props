@@ -6,6 +6,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
+    
+    <Authors>MeinLiX</Authors>
+    <RepositoryType>git</RepositoryType>
+
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <Version>1.0.0</Version>
     <AssemblyVersion>1.0.0.0</AssemblyVersion>

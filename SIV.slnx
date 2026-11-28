@@ -30,4 +30,7 @@
   <Project Path="src/SIV.Launcher/SIV.Launcher.csproj">
     <Platform Project="x64" />
   </Project>
+  <Project Path="tests/SIV.Tests/SIV.Tests.csproj">
+    <Platform Project="x64" />
+  </Project>
 </Solution>

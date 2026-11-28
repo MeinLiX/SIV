@@ -9,8 +9,11 @@ namespace SIV.Infrastructure.Steam;
 public sealed class SteamWebSession : IDisposable
 {
     private const string CommunityHost = "steamcommunity.com";
+    private static readonly Uri CommunityUri = new($"https://{CommunityHost}");
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0";
+
+    private sealed record SessionToken(string AccessToken, DateTime ExpiresUtc);
 
     private readonly SteamConnectionService _connection;
     private readonly ILogger<SteamWebSession> _logger;
@@ -19,20 +22,21 @@ public sealed class SteamWebSession : IDisposable
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
     private readonly string _sessionId = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12));
 
-    private string? _refreshToken;
-    private string? _accessToken;
-    private DateTime _accessTokenExpiresUtc = DateTime.MinValue;
+    private volatile string? _refreshToken;
+    private volatile SessionToken? _token;
 
     public SteamWebSession(SteamConnectionService connection, ILogger<SteamWebSession> logger)
     {
         _connection = connection;
         _logger = logger;
 
-        var handler = new HttpClientHandler
+        var handler = new SocketsHttpHandler
         {
             CookieContainer = _cookies,
             UseCookies = true,
-            AutomaticDecompression = DecompressionMethods.All
+            AutomaticDecompression = DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            MaxConnectionsPerServer = 4
         };
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(20) };
         _http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", UserAgent);
@@ -45,8 +49,14 @@ public sealed class SteamWebSession : IDisposable
     /// <summary>Shared authenticated client for Steam Community requests.</summary>
     public HttpClient Client => _http;
 
-    public bool IsAuthenticated =>
-        _accessToken is not null && DateTime.UtcNow.AddMinutes(5) < _accessTokenExpiresUtc;
+    public bool IsAuthenticated
+    {
+        get
+        {
+            var token = _token;
+            return token is not null && DateTime.UtcNow.AddMinutes(5) < token.ExpiresUtc;
+        }
+    }
 
     /// <summary>
     /// Provides the refresh token captured during login so the web session can mint
@@ -58,15 +68,15 @@ public sealed class SteamWebSession : IDisposable
             return;
 
         _refreshToken = refreshToken;
-        _accessToken = null;
-        _accessTokenExpiresUtc = DateTime.MinValue;
+        _token = null;
+        ExpireCookies();
     }
 
     public void Clear()
     {
         _refreshToken = null;
-        _accessToken = null;
-        _accessTokenExpiresUtc = DateTime.MinValue;
+        _token = null;
+        ExpireCookies();
     }
 
     /// <summary>
@@ -90,8 +100,14 @@ public sealed class SteamWebSession : IDisposable
             if (IsAuthenticated)
                 return true;
 
+            refreshToken = _refreshToken;
+            steamId = _connection.SteamId;
+            if (refreshToken is null || steamId is null || !_connection.IsLoggedIn)
+                return false;
+
             var result = await _connection.Client.Authentication
                 .GenerateAccessTokenForAppAsync(steamId, refreshToken)
+                .WaitAsync(ct)
                 .ConfigureAwait(false);
 
             if (string.IsNullOrEmpty(result.AccessToken))
@@ -101,13 +117,17 @@ public sealed class SteamWebSession : IDisposable
             if (!string.IsNullOrEmpty(result.RefreshToken))
                 _refreshToken = result.RefreshToken;
 
-            _accessToken = result.AccessToken;
-            _accessTokenExpiresUtc = ReadJwtExpiry(result.AccessToken) ?? DateTime.UtcNow.AddMinutes(15);
+            var expiresUtc = ReadJwtExpiry(result.AccessToken) ?? DateTime.UtcNow.AddMinutes(15);
+            _token = new SessionToken(result.AccessToken, expiresUtc);
 
             ApplyCookies(steamId.ConvertToUInt64(), result.AccessToken);
             _logger.LogInformation(
-                "Steam web session authenticated (token valid until {Expiry:u})", _accessTokenExpiresUtc);
+                "Steam web session authenticated (token valid until {Expiry:u})", expiresUtc);
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -132,6 +152,12 @@ public sealed class SteamWebSession : IDisposable
     private void SetCookie(string name, string value)
     {
         _cookies.Add(new Cookie(name, value, "/", CommunityHost) { Secure = true });
+    }
+
+    private void ExpireCookies()
+    {
+        foreach (Cookie cookie in _cookies.GetCookies(CommunityUri))
+            cookie.Expired = true;
     }
 
     private void OnDisconnected(EResult _) => Clear();

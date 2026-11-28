@@ -9,6 +9,7 @@ public interface ISettingsService
     int PriceMaxConcurrency { get; set; }
     int PriceMaxConsecutiveFailures { get; set; }
     int PriceRetryDelaySeconds { get; set; }
+    bool UseBulkPriceFeed { get; set; }
     AppTheme Theme { get; set; }
     bool EnableIconCache { get; set; }
     string UpdateRepoUrl { get; set; }

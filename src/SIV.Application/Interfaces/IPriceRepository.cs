@@ -8,6 +8,7 @@ public interface IPriceRepository
     Task<Price?> GetPriceAsync(string marketHashName, CancellationToken ct = default);
     Task<IReadOnlyList<Price>> GetPricesByNamesAsync(IReadOnlyList<string> marketHashNames, CancellationToken ct = default);
     Task UpsertPriceAsync(Price price, CancellationToken ct = default);
+    Task UpsertPricesAsync(IReadOnlyList<Price> prices, CancellationToken ct = default);
     Task<PriceFetchSession?> GetActiveSessionAsync(CancellationToken ct = default);
     Task<PriceFetchSession> CreateSessionAsync(PriceFetchSession session, CancellationToken ct = default);
     Task UpdateSessionAsync(PriceFetchSession session, CancellationToken ct = default);

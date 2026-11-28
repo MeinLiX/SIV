@@ -52,8 +52,10 @@ public static class ServiceCollectionExtensions
             builder.AddSerilog(dispose: true);
         });
 
+        var pragmaInterceptor = new SqlitePragmaInterceptor();
         services.AddDbContextFactory<SivDbContext>(options =>
-            options.UseSqlite($"Data Source={dbPath}"));
+            options.UseSqlite($"Data Source={dbPath}")
+                   .AddInterceptors(pragmaInterceptor));
 
         services.AddDataProtection()
             .SetApplicationName("SIV")
@@ -74,7 +76,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IPricingService, PricingService>();
 
         var settingsService = new JsonSettingsService(appDataPath);
-        settingsService.LoadAsync().GetAwaiter().GetResult();
+        settingsService.Load();
         services.AddSingleton<ISettingsService>(settingsService);
 
         services.AddSingleton<IIconCacheService>(sp =>
@@ -95,25 +97,7 @@ public static class ServiceCollectionExtensions
         {
             var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<SivDbContext>>();
             using var db = dbFactory.CreateDbContext();
-            db.Database.EnsureCreated();
-
-            using var cmd = db.Database.GetDbConnection().CreateCommand();
-            db.Database.OpenConnection();
-            cmd.CommandText = "PRAGMA table_info(Prices)";
-            using var reader = cmd.ExecuteReader();
-            bool hasRequestUrl = false;
-            while (reader.Read())
-            {
-                if (reader.GetString(1) == "RequestUrl")
-                    hasRequestUrl = true;
-            }
-            reader.Close();
-            if (!hasRequestUrl)
-            {
-                using var alter = db.Database.GetDbConnection().CreateCommand();
-                alter.CommandText = "ALTER TABLE Prices ADD COLUMN RequestUrl TEXT NOT NULL DEFAULT ''";
-                alter.ExecuteNonQuery();
-            }
+            SivDbContext.ConfigureDatabase(db);
         }
 
         return provider;

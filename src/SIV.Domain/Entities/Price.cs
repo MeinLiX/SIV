@@ -8,4 +8,5 @@ public class Price
     public string Source { get; set; } = string.Empty;
     public string RequestUrl { get; set; } = string.Empty;
     public DateTime UpdatedAt { get; set; }
+    public bool IsUnavailable { get; set; }
 }

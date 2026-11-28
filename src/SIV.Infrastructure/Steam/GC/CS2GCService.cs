@@ -57,7 +57,7 @@ public sealed class CS2GCService : IGCService
     private Dictionary<string, WebApiItemData>? _webApiByMarketHashName;
     private Dictionary<string, WebApiItemData>? _webApiByBaseName;
 
-    private record WebApiItemData(string IconUrl, bool Tradable, bool Marketable, bool CanFetchMarketPrice, bool IsTemporaryTradeLock);
+    private record WebApiItemData(string IconUrl, bool Tradable, bool Marketable, bool CanFetchMarketPrice, bool IsTemporaryTradeLock, string? MarketHashName = null);
 
     public Task ConnectAsync(CancellationToken ct = default)
     {
@@ -167,14 +167,17 @@ public sealed class CS2GCService : IGCService
                 _logger.LogInformation(
                     "Found {Count} items for CasketId={CasketId} already in SO cache, skipping GC request",
                     cachedCasketItems.Count, casketId);
+                var nonTradableIds = new HashSet<ulong>();
                 var cachedMapped = cachedCasketItems.Select(i =>
                 {
+                    if (HasCannotTradeAttribute(i))
+                        nonTradableIds.Add(i.Id);
                     var mapped = MapToInventoryItem(i);
                     mapped.ContainedInCasketId = casketId;
                     return mapped;
                 }).ToList();
                 ApplyAcquiredOrder(cachedMapped);
-                await EnrichItemsFromCachedWebApiAsync(cachedMapped);
+                await EnrichItemsFromCachedWebApiAsync(cachedMapped, nonTradableIds);
                 return cachedMapped;
             }
         }
@@ -195,14 +198,17 @@ public sealed class CS2GCService : IGCService
                 _allRawItems.RemoveAll(i => IsContainedInCasket(i) && GetCasketIdFromAttributes(i) == casketId);
                 _allRawItems.AddRange(items);
             }
+            var nonTradableIds = new HashSet<ulong>();
             var casketMapped = items.Select(i =>
             {
+                if (HasCannotTradeAttribute(i))
+                    nonTradableIds.Add(i.Id);
                 var mapped = MapToInventoryItem(i);
                 mapped.ContainedInCasketId = casketId;
                 return mapped;
             }).ToList();
             ApplyAcquiredOrder(casketMapped);
-            await EnrichItemsFromCachedWebApiAsync(casketMapped);
+            await EnrichItemsFromCachedWebApiAsync(casketMapped, nonTradableIds);
             return casketMapped;
         }
         catch (TimeoutException ex)
@@ -507,6 +513,8 @@ public sealed class CS2GCService : IGCService
         bool isCasket = false;
         bool isTemporaryTradeLock = false;
         bool hadTradeLockAttribute = false;
+        bool hasKillEater = false;
+        bool cannotTrade = false;
         DateTimeOffset? tradeLockExpiresAt = null;
         int? graffitiUsesRemaining = null;
         int graffitiTintId = 0;
@@ -520,6 +528,10 @@ public sealed class CS2GCService : IGCService
 
             switch (attr.DefIndex)
             {
+                case 2:
+                    if (ReadAttributeInt32(attr) != 0)
+                        cannotTrade = true;
+                    break;
                 case 6:
                     paintIndex = (int)ReadAttributeFloat(attr);
                     break;
@@ -528,6 +540,9 @@ public sealed class CS2GCService : IGCService
                     break;
                 case 7:
                     paintSeed = (int)ReadAttributeFloat(attr);
+                    break;
+                case 80:
+                    hasKillEater = true;
                     break;
                 case 270:
                     casketItemCount = ReadAttributeInt32(attr);
@@ -589,10 +604,14 @@ public sealed class CS2GCService : IGCService
             "Item {Id}: DefIndex={DefIndex}, PaintIndex={PaintIndex}, StickerKit={StickerKit}, KeychainId={KeychainId}, SkinName='{SkinName}', BaseName='{BaseName}'",
             proto.Id, defIndex, paintIndex, stickerKitId, keychain.KeychainId, skinName, baseName);
 
-        var marketHashName = _itemDefs?.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, keychain.KeychainId, graffitiTintId) ?? string.Empty;
+        var effectiveQuality = (hasKillEater && proto.Quality != 12) ? 9 : proto.Quality;
+        var marketHashName = _itemDefs is CS2ItemDefinitionProvider cs2Defs
+            ? cs2Defs.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, keychain.KeychainId, graffitiTintId, effectiveQuality) ?? string.Empty
+            : _itemDefs?.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, keychain.KeychainId, graffitiTintId) ?? string.Empty;
         var itemName = BuildDisplayName(baseName, skinName);
         var resolvedStickers = CanHaveStickers(defIndex, paintIndex) ? ResolveStickers(stickerSlots) : [];
         var resolvedKeychain = ResolveKeychain(keychain);
+        var isNonMarketable = cannotTrade || IsItemNonMarketable(defIndex, paintIndex, effectiveQuality, isCasket);
 
         return new InventoryItem
         {
@@ -603,7 +622,7 @@ public sealed class CS2GCService : IGCService
             BaseName = baseName,
             CustomName = proto.CustomName ?? string.Empty,
             CustomDescription = proto.CustomDesc ?? string.Empty,
-            Quality = proto.Quality,
+            Quality = effectiveQuality,
             Rarity = (ItemRarity)proto.Rarity,
             Exterior = GetExterior(paintWear),
             PaintIndex = paintIndex,
@@ -616,18 +635,18 @@ public sealed class CS2GCService : IGCService
             CasketItemCount = casketItemCount,
             IconUrl = _itemDefs?.GetItemIconPath(defIndex, paintIndex, itemStickerKitId, keychain.KeychainId, graffitiTintId) ?? string.Empty,
             Name = itemName,
-            GroupKey = BuildGroupKey(defIndex, paintIndex, paintWear, isCasket, stickerKitId, keychain.KeychainId),
+            GroupKey = BuildGroupKey(defIndex, paintIndex, paintWear, isCasket, stickerKitId, keychain.KeychainId, effectiveQuality, graffitiTintId),
             MarketHashName = string.IsNullOrWhiteSpace(marketHashName) ? BuildDisplayName(baseName, skinName) : marketHashName,
             Tradable = false,
             Marketable = false,
             IsTemporaryTradeLock = isTemporaryTradeLock,
             TradeLockExpiresAt = tradeLockExpiresAt,
-            CanFetchMarketPrice = hadTradeLockAttribute,
+            CanFetchMarketPrice = !isNonMarketable && hadTradeLockAttribute,
             IsGraffiti = defIndex is 1348 or 1349,
             GraffitiUsesRemaining = graffitiUsesRemaining,
             GraffitiTintId = graffitiTintId,
             RarityColor = _itemDefs?.GetRarityColor(proto.Rarity) ?? string.Empty,
-            QualityColor = _itemDefs?.GetQualityColor(proto.Quality) ?? string.Empty,
+            QualityColor = _itemDefs?.GetQualityColor(effectiveQuality) ?? string.Empty,
             Origin = (int)proto.Origin
         };
     }
@@ -686,11 +705,17 @@ public sealed class CS2GCService : IGCService
             var unmatchedCount = 0;
             foreach (var item in items)
             {
-                var data = ResolveWebApiData(item, byAssetId);
-                if (data is null)
+                var resolved = ResolveWebApiData(item, byAssetId);
+                if (resolved is null)
                 {
                     unmatchedCount++;
                     continue;
+                }
+
+                var (data, isExactMatch) = resolved.Value;
+                if (isExactMatch && !string.IsNullOrWhiteSpace(data.MarketHashName))
+                {
+                    item.MarketHashName = data.MarketHashName;
                 }
 
                 if (!string.IsNullOrEmpty(data.IconUrl))
@@ -700,7 +725,8 @@ public sealed class CS2GCService : IGCService
                 }
                 item.Tradable = data.Tradable;
                 item.Marketable = data.Marketable;
-                item.CanFetchMarketPrice = item.CanFetchMarketPrice || data.CanFetchMarketPrice;
+                item.CanFetchMarketPrice = !IsItemNonMarketable(item.DefIndex, item.PaintIndex, item.Quality, item.IsCasket)
+                    && (item.CanFetchMarketPrice || data.CanFetchMarketPrice);
                 item.IsTemporaryTradeLock = item.IsTemporaryTradeLock || data.IsTemporaryTradeLock;
                 enrichedFlags++;
             }
@@ -725,23 +751,34 @@ public sealed class CS2GCService : IGCService
         }
     }
 
-    private async Task EnrichItemsFromCachedWebApiAsync(List<InventoryItem> items)
+    private async Task EnrichItemsFromCachedWebApiAsync(List<InventoryItem> items, HashSet<ulong>? nonTradableIds = null)
     {
         var enriched = 0;
         var defaulted = 0;
         foreach (var item in items)
         {
-            if (string.IsNullOrEmpty(item.MarketHashName))
-                continue;
+            var isNonMarketable = (nonTradableIds?.Contains(item.Id) == true)
+                || IsItemNonMarketable(item.DefIndex, item.PaintIndex, item.Quality, item.IsCasket);
 
-            var data = ResolveWebApiData(item);
-            if (data is not null)
+            if (string.IsNullOrEmpty(item.MarketHashName))
             {
+                if (isNonMarketable)
+                    item.CanFetchMarketPrice = false;
+                continue;
+            }
+
+            var resolved = ResolveWebApiData(item);
+            if (resolved is not null)
+            {
+                var (data, isExactMatch) = resolved.Value;
+                if (isExactMatch && !string.IsNullOrWhiteSpace(data.MarketHashName))
+                    item.MarketHashName = data.MarketHashName;
+
                 if (!string.IsNullOrEmpty(data.IconUrl))
                     item.IconUrl = data.IconUrl;
                 item.Tradable = data.Tradable;
                 item.Marketable = data.Marketable;
-                item.CanFetchMarketPrice = item.CanFetchMarketPrice || data.CanFetchMarketPrice;
+                item.CanFetchMarketPrice = !isNonMarketable && (item.CanFetchMarketPrice || data.CanFetchMarketPrice);
                 item.IsTemporaryTradeLock = item.IsTemporaryTradeLock || data.IsTemporaryTradeLock;
                 enriched++;
             }
@@ -749,7 +786,7 @@ public sealed class CS2GCService : IGCService
             {
                 item.Marketable = false;
                 item.Tradable = false;
-                item.CanFetchMarketPrice = !string.IsNullOrWhiteSpace(item.MarketHashName);
+                item.CanFetchMarketPrice = !isNonMarketable && !string.IsNullOrWhiteSpace(item.MarketHashName);
                 item.IsTemporaryTradeLock = false;
                 defaulted++;
             }
@@ -763,26 +800,26 @@ public sealed class CS2GCService : IGCService
             await FetchMissingIconsFromMarketAsync(unmatched);
     }
 
-    private WebApiItemData? ResolveWebApiData(InventoryItem item, Dictionary<ulong, WebApiItemData>? byAssetId = null)
+    private (WebApiItemData Data, bool IsExactMatch)? ResolveWebApiData(InventoryItem item, Dictionary<ulong, WebApiItemData>? byAssetId = null)
     {
         if (byAssetId is not null && byAssetId.TryGetValue(item.Id, out var assetData))
-            return assetData;
+            return (assetData, true);
 
         if (byAssetId is not null && item.OriginalId != item.Id && byAssetId.TryGetValue(item.OriginalId, out var origData))
-            return origData;
+            return (origData, true);
 
         if (!string.IsNullOrEmpty(item.MarketHashName))
         {
             if (_webApiByMarketHashName?.TryGetValue(item.MarketHashName, out var nameData) == true)
-                return nameData;
+                return (nameData, true);
 
             var baseName = StripExterior(item.MarketHashName);
             if (_webApiByBaseName?.TryGetValue(baseName, out var baseData) == true)
-                return baseData;
+                return (baseData, false);
 
             var genericBase = StripTrailingParenthetical(item.MarketHashName);
             if (genericBase != item.MarketHashName && _webApiByBaseName?.TryGetValue(genericBase, out var genericData) == true)
-                return genericData;
+                return (genericData, false);
         }
 
         return null;
@@ -861,7 +898,7 @@ public sealed class CS2GCService : IGCService
 
                     if (classid is not null)
                     {
-                        var data = new WebApiItemData(iconUrl ?? string.Empty, tradable, marketable, canFetchMarketPrice, isTemporaryTradeLock);
+                        var data = new WebApiItemData(iconUrl ?? string.Empty, tradable, marketable, canFetchMarketPrice, isTemporaryTradeLock, marketHashName);
                         descMap[$"{classid}_{instanceid}"] = data;
                         if (!string.IsNullOrEmpty(marketHashName))
                         {
@@ -1073,12 +1110,14 @@ public sealed class CS2GCService : IGCService
     private static WebApiItemData MergeWebApiItemData(WebApiItemData existing, WebApiItemData candidate)
     {
         var iconUrl = !string.IsNullOrWhiteSpace(existing.IconUrl) ? existing.IconUrl : candidate.IconUrl;
+        var mhn = !string.IsNullOrWhiteSpace(existing.MarketHashName) ? existing.MarketHashName : candidate.MarketHashName;
         return new WebApiItemData(
             iconUrl,
             existing.Tradable || candidate.Tradable,
             existing.Marketable || candidate.Marketable,
             existing.CanFetchMarketPrice || candidate.CanFetchMarketPrice,
-            existing.IsTemporaryTradeLock || candidate.IsTemporaryTradeLock);
+            existing.IsTemporaryTradeLock || candidate.IsTemporaryTradeLock,
+            mhn);
     }
 
     public async Task<int?> GetInventoryCountAsync(CancellationToken ct = default)
@@ -1225,12 +1264,32 @@ public sealed class CS2GCService : IGCService
             : $"{baseName} | {skinName}";
     }
 
-    private static string BuildGroupKey(uint defIndex, int paintIndex, float paintWear, bool isCasket, int stickerKitId = 0, int keychainId = 0)
+    internal static string BuildGroupKey(uint defIndex, int paintIndex, float paintWear, bool isCasket, int stickerKitId = 0, int keychainId = 0, int quality = 0, int graffitiTintId = 0)
     {
         if (isCasket)
             return $"casket:{defIndex}";
 
-        return $"{defIndex}:{paintIndex}:{(int)GetExterior(paintWear)}:{stickerKitId}:{keychainId}";
+        return $"{defIndex}:{paintIndex}:{(int)GetExterior(paintWear)}:{stickerKitId}:{keychainId}:{quality}:{graffitiTintId}";
+    }
+
+    private bool IsItemNonMarketable(uint defIndex, int paintIndex, int quality, bool isCasket)
+    {
+        if (_itemDefs is CS2ItemDefinitionProvider cs2Defs)
+            return cs2Defs.IsKnownNonMarketable(defIndex, paintIndex, quality, isCasket);
+
+        return isCasket
+            || defIndex is 1201 or 1349 or 42 or 59 or (>= 43 and <= 49) or 5028 or 5029
+            || (paintIndex == 0 && defIndex is >= 1 and <= 64);
+    }
+
+    private static bool HasCannotTradeAttribute(CSOEconItem item)
+    {
+        foreach (var attr in item.Attribute)
+        {
+            if (attr.DefIndex == 2 && ReadAttributeInt32(attr) != 0)
+                return true;
+        }
+        return false;
     }
 
     private List<InventorySticker> ResolveStickers(StickerBuilder[] stickerSlots)

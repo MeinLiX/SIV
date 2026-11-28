@@ -240,6 +240,9 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     }
 
     public string? GetMarketHashName(uint defIndex, int paintIndex, float paintWear, int stickerKitId = 0, int keychainId = 0, int graffitiTintId = 0)
+        => GetMarketHashName(defIndex, paintIndex, paintWear, stickerKitId, keychainId, graffitiTintId, quality: 0);
+
+    public string? GetMarketHashName(uint defIndex, int paintIndex, float paintWear, int stickerKitId, int keychainId, int graffitiTintId, int quality)
     {
         if (SpecialItems.TryGetValue(defIndex, out var special))
             return special;
@@ -248,7 +251,21 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         if (string.IsNullOrWhiteSpace(weaponName))
             return null;
 
-        var prefix = IsKnife(defIndex) ? "★ " : "";
+        var starPrefix = (IsKnife(defIndex) || IsGlove(defIndex)) && !weaponName.StartsWith("★ ", StringComparison.Ordinal)
+            ? "★ "
+            : "";
+
+        var allowQualityPrefix = defIndex is not (1209 or 1348 or 1349 or 4609);
+        var qualityPrefix = allowQualityPrefix
+            ? quality switch
+            {
+                9 when !weaponName.StartsWith("StatTrak™ ", StringComparison.Ordinal) => "StatTrak™ ",
+                12 when !weaponName.StartsWith("Souvenir ", StringComparison.Ordinal) => "Souvenir ",
+                _ => ""
+            }
+            : "";
+
+        var prefix = $"{starPrefix}{qualityPrefix}";
 
         if (keychainId > 0)
         {
@@ -290,6 +307,30 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         return string.IsNullOrWhiteSpace(exterior)
             ? baseName
             : $"{baseName} ({exterior})";
+    }
+
+    public bool IsKnownNonMarketable(uint defIndex, int paintIndex, int quality, bool isCasket)
+    {
+        if (isCasket || defIndex == 1201)
+            return true;
+
+        // Unsealed/opened graffiti (1349) cannot be marketed; only Sealed Graffiti (1348) can.
+        if (defIndex == 1349)
+            return true;
+
+        // Default CT/T knives, grenades, C4, and default stock gloves.
+        if (defIndex is 42 or 59 or (>= 43 and <= 49) or 5028 or 5029)
+            return true;
+
+        // Base stock weapons without a paint kit are never marketable.
+        if (paintIndex == 0 && defIndex is >= 1 and <= 64)
+            return true;
+
+        // Stock/Normal quality items without a paint kit (excluding vanilla knives 500..526).
+        if (quality == 0 && paintIndex == 0 && !IsKnife(defIndex) && defIndex < 500)
+            return true;
+
+        return false;
     }
 
     public string? GetPaintKitName(int paintIndex)
@@ -459,6 +500,9 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     private static bool IsKnife(uint defIndex) =>
         defIndex is 42 or 59 or (>= 500 and <= 526);
 
+    private static bool IsGlove(uint defIndex) =>
+        defIndex is 4725 or 5027 or (>= 5030 and <= 5035);
+
     /// <summary>
     /// Per-knife paint kit indices (sourced from @ianlucas/cs2-lib).
     /// </summary>
@@ -488,7 +532,7 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
 
     private static string GetExteriorString(float wear) => wear switch
     {
-        <= 0.07f => "Factory New",
+        < 0.07f => "Factory New",
         < 0.15f => "Minimal Wear",
         < 0.38f => "Field-Tested",
         < 0.45f => "Well-Worn",

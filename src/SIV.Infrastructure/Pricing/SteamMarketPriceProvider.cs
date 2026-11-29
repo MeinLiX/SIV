@@ -2,177 +2,244 @@ using Microsoft.Extensions.Logging;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Games;
-using SIV.Infrastructure.Steam;
+using System.Globalization;
 using System.Net;
 using System.Text.Json;
 
 namespace SIV.Infrastructure.Pricing;
 
-public sealed class SteamMarketPriceProvider : IPriceProvider
+public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
 {
-    private readonly SteamWebSession _session;
-    private readonly IItemDefinitionProvider? _itemDefs;
+    private const string UserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0";
+
+    private readonly HttpClient _http;
+    private readonly bool _ownsHttpClient;
+    private readonly ISteamMarketRateLimiter _rateLimiter;
     private readonly ILogger<SteamMarketPriceProvider> _logger;
     private readonly uint _appId;
 
     public string SourceName => "steam_market";
 
     public SteamMarketPriceProvider(
-        SteamWebSession session,
+        ISteamMarketRateLimiter rateLimiter,
         IGameDefinition gameDefinition,
-        IEnumerable<IItemDefinitionProvider> itemDefs,
+        ILogger<SteamMarketPriceProvider> logger)
+        : this(CreateDedicatedHttpClient(), ownsHttpClient: true, rateLimiter, gameDefinition.AppId, logger)
+    {
+    }
+
+    public SteamMarketPriceProvider(
+        HttpClient httpClient,
+        ISteamMarketRateLimiter rateLimiter,
+        uint appId,
+        ILogger<SteamMarketPriceProvider> logger)
+        : this(httpClient, ownsHttpClient: false, rateLimiter, appId, logger)
+    {
+    }
+
+    private SteamMarketPriceProvider(
+        HttpClient httpClient,
+        bool ownsHttpClient,
+        ISteamMarketRateLimiter rateLimiter,
+        uint appId,
         ILogger<SteamMarketPriceProvider> logger)
     {
-        _session = session;
-        _appId = gameDefinition.AppId;
-        _itemDefs = itemDefs.FirstOrDefault(d => d.AppId == _appId);
+        _http = httpClient;
+        _ownsHttpClient = ownsHttpClient;
+        _rateLimiter = rateLimiter;
+        _appId = appId;
         _logger = logger;
     }
 
     public async Task<IReadOnlyList<PriceResult>> GetPricesAsync(IReadOnlyList<string> marketHashNames, CancellationToken ct = default)
     {
-        await _session.EnsureAuthenticatedAsync(ct).ConfigureAwait(false);
+        if (marketHashNames.Count == 0)
+            return [];
 
         var results = new List<PriceResult>(marketHashNames.Count);
         foreach (var name in marketHashNames)
         {
             ct.ThrowIfCancellationRequested();
-            results.Add(await FetchOneAsync(name, ct).ConfigureAwait(false));
+            results.Add(await FetchPriceOverviewAsync(name, ct).ConfigureAwait(false));
         }
         return results;
     }
 
     /// <summary>
-    /// Tries the authenticated <c>/render/</c> endpoint first (price + icon in one call).
-    /// Falls back to the simpler <c>priceoverview</c> endpoint if the render call returns
-    /// HTML (login/CAPTCHA redirect, no listings, restricted item) or no price.
+    /// Queries Steam's lightweight unauthenticated <c>/market/priceoverview/</c> endpoint (single HTTP call).
+    /// Distinguishes confirmed unlisted/non-marketable responses (<see cref="PriceResult.IsUnavailable"/> = true)
+    /// from transient server/network errors (<see cref="PriceResult.IsUnavailable"/> = false) and HTTP 429 rate limits.
     /// </summary>
-    private async Task<PriceResult> FetchOneAsync(string name, CancellationToken ct)
+    private async Task<PriceResult> FetchPriceOverviewAsync(string name, CancellationToken ct)
     {
-        var renderResult = await TryRenderAsync(name, ct).ConfigureAwait(false);
-        if (renderResult?.PriceUSD is not null)
-            return renderResult;
+        await _rateLimiter.WaitAsync(ct).ConfigureAwait(false);
 
-        return await PriceOverviewAsync(name, ct).ConfigureAwait(false);
-    }
-
-    private async Task<PriceResult?> TryRenderAsync(string name, CancellationToken ct)
-    {
         try
         {
             var encoded = Uri.EscapeDataString(name);
-            var listingUrl = $"https://steamcommunity.com/market/listings/{_appId}/{encoded}";
-            var renderUrl = $"{listingUrl}/render/?query=&start=0&count=10&country=US&language=english&currency=1";
+            var url = $"https://steamcommunity.com/market/priceoverview/?appid={_appId}&currency=1&country=US&market_hash_name={encoded}";
 
-            using var req = new HttpRequestMessage(HttpMethod.Get, renderUrl);
-            req.Headers.TryAddWithoutValidation("Accept", "*/*");
-            req.Headers.TryAddWithoutValidation("Referer", listingUrl);
-            req.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
+            using var req = new HttpRequestMessage(HttpMethod.Get, url)
+            {
+                Version = HttpVersion.Version20,
+                VersionPolicy = HttpVersionPolicy.RequestVersionOrHigher
+            };
+            req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
 
-            using var resp = await _session.Client.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct)
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct)
                 .ConfigureAwait(false);
 
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
-                throw new HttpRequestException("Steam Market rate limited", null, HttpStatusCode.TooManyRequests);
-
-            if (!resp.IsSuccessStatusCode)
-                return null;
+            {
+                var retryAfter = ParseRetryAfter(resp);
+                _rateLimiter.ReportThrottled(retryAfter);
+                throw new HttpRequestException(
+                    retryAfter.HasValue
+                        ? $"Steam Market rate limited (Retry-After: {(int)retryAfter.Value.TotalSeconds}s)"
+                        : "Steam Market rate limited",
+                    null,
+                    HttpStatusCode.TooManyRequests);
+            }
 
             var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
 
-            // Steam returns HTML when the session cookie is invalid (wrong token audience),
-            // the item has no active listings, or it hits a CAPTCHA/age gate.
-            if (IsHtml(body))
+            // Steam returns HTTP 500 with {"success":false} when an item does not exist on the market.
+            if (resp.StatusCode == HttpStatusCode.InternalServerError && !IsHtml(body) && TryParseJsonFailure(body))
             {
-                _logger.LogDebug("Render returned HTML for '{Name}' — falling back to priceoverview", name);
-                return null;
+                _rateLimiter.ReportSuccess();
+                return new PriceResult(name, null, SourceName, DateTime.UtcNow, IsUnavailable: true);
             }
 
-            return ParseRender(name, body);
+            if (!resp.IsSuccessStatusCode)
+            {
+                _rateLimiter.ReportError();
+                return new PriceResult(name, null, null, IsUnavailable: false);
+            }
+
+            if (IsHtml(body))
+            {
+                _rateLimiter.ReportError();
+                _logger.LogDebug("Priceoverview returned HTML for '{Name}'", name);
+                return new PriceResult(name, null, null, IsUnavailable: false);
+            }
+
+            return ParsePriceOverview(name, body);
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
         {
             throw;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Render fetch failed for '{Name}'", name);
-            return null;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _rateLimiter.ReportError();
+            _logger.LogDebug(ex, "Priceoverview fetch failed for '{Name}'", name);
+            return new PriceResult(name, null, null, IsUnavailable: false);
         }
     }
 
-    private async Task<PriceResult> PriceOverviewAsync(string name, CancellationToken ct)
+    private PriceResult ParsePriceOverview(string name, string body)
     {
         try
         {
-            var encoded = Uri.EscapeDataString(name);
-            var url = $"https://steamcommunity.com/market/priceoverview/?appid={_appId}&currency=1&market_hash_name={encoded}";
-
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.TryAddWithoutValidation("Accept", "*/*");
-
-            using var resp = await _session.Client.SendAsync(req, ct).ConfigureAwait(false);
-
-            if (resp.StatusCode == HttpStatusCode.TooManyRequests)
-                throw new HttpRequestException("Steam Market rate limited", null, HttpStatusCode.TooManyRequests);
-
-            if (!resp.IsSuccessStatusCode)
-                return new PriceResult(name, null, null);
-
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (IsHtml(body))
-                return new PriceResult(name, null, null);
-
             using var doc = JsonDocument.Parse(body);
             var root = doc.RootElement;
 
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                _rateLimiter.ReportError();
+                return new PriceResult(name, null, null, IsUnavailable: false);
+            }
+
             if (!IsSuccess(root))
-                return new PriceResult(name, null, null);
-
-            if (root.TryGetProperty("lowest_price", out var lp))
             {
-                var price = ParsePriceText(lp.GetString());
-                return new PriceResult(name, price, price.HasValue ? SourceName : null);
+                // Valid JSON {"success":false} indicates item is not listed on the Steam Market.
+                _rateLimiter.ReportSuccess();
+                return new PriceResult(name, null, SourceName, DateTime.UtcNow, IsUnavailable: true);
             }
 
-            return new PriceResult(name, null, null);
-        }
-        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogDebug(ex, "Priceoverview fetch failed for '{Name}'", name);
-            return new PriceResult(name, null, null);
-        }
-    }
+            decimal? price = null;
+            if (root.TryGetProperty("lowest_price", out var lp) && lp.ValueKind == JsonValueKind.String)
+                price = ParsePriceText(lp.GetString());
 
-    private PriceResult ParseRender(string name, string json)
-    {
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
+            if (price is null && root.TryGetProperty("median_price", out var mp) && mp.ValueKind == JsonValueKind.String)
+                price = ParsePriceText(mp.GetString());
 
-            if (root.ValueKind != JsonValueKind.Object || !IsSuccess(root))
-                return new PriceResult(name, null, null);
+            _rateLimiter.ReportSuccess();
 
-            var price = ExtractLowestPrice(root);
-            var icon = ExtractIconUrl(root);
+            if (price.HasValue)
+                return new PriceResult(name, price.Value, SourceName, DateTime.UtcNow, IsUnavailable: false);
 
-            if (icon is not null && _itemDefs is not null)
-            {
-                _itemDefs.PopulateIconCache(
-                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [name] = icon });
-            }
-
-            return new PriceResult(name, price, price.HasValue ? SourceName : null, IconUrl: icon);
+            // {"success":true} with neither lowest_price nor median_price means 0 listings & no recent sales.
+            return new PriceResult(name, null, SourceName, DateTime.UtcNow, IsUnavailable: true);
         }
         catch (JsonException ex)
         {
-            _logger.LogDebug(ex, "Failed to parse render JSON for '{Name}'", name);
-            return new PriceResult(name, null, null);
+            _rateLimiter.ReportError();
+            _logger.LogDebug(ex, "Failed to parse priceoverview JSON for '{Name}'", name);
+            return new PriceResult(name, null, null, IsUnavailable: false);
+        }
+    }
+
+    private static HttpClient CreateDedicatedHttpClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            UseCookies = false,
+            AutomaticDecompression = DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            MaxConnectionsPerServer = 2
+        };
+
+        var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(15),
+            DefaultRequestVersion = HttpVersion.Version20,
+            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrHigher
+        };
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", UserAgent);
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+        return client;
+    }
+
+    internal static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter is null)
+            return null;
+
+        if (retryAfter.Delta is { } delta && delta > TimeSpan.Zero)
+            return delta;
+
+        if (retryAfter.Date is { } date)
+        {
+            var diff = date - DateTimeOffset.UtcNow;
+            if (diff > TimeSpan.Zero)
+                return diff;
+        }
+
+        return null;
+    }
+
+    private static bool TryParseJsonFailure(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
+            return false;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("success", out _)
+                && !IsSuccess(doc.RootElement);
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -183,13 +250,13 @@ public sealed class SteamMarketPriceProvider : IPriceProvider
         return span.Length > 0 && span[0] == '<';
     }
 
-    private static decimal? ParsePriceText(string? raw)
+    internal static decimal? ParsePriceText(string? raw)
     {
-        if (string.IsNullOrEmpty(raw)) return null;
-        // Strip currency symbols; keep digits and the decimal point only.
+        if (string.IsNullOrWhiteSpace(raw)) return null;
         var cleaned = new string(raw.Where(c => char.IsDigit(c) || c == '.').ToArray());
-        return decimal.TryParse(cleaned, System.Globalization.NumberStyles.Any,
-            System.Globalization.CultureInfo.InvariantCulture, out var val) && val > 0 ? val : null;
+        return decimal.TryParse(cleaned, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var val) && val > 0
+            ? val
+            : null;
     }
 
     private static bool IsSuccess(JsonElement root)
@@ -205,72 +272,9 @@ public sealed class SteamMarketPriceProvider : IPriceProvider
         };
     }
 
-    private static decimal? ExtractLowestPrice(JsonElement root)
+    public void Dispose()
     {
-        if (!root.TryGetProperty("listinginfo", out var listings) || listings.ValueKind != JsonValueKind.Object)
-            return null;
-
-        decimal? lowest = null;
-        foreach (var listing in listings.EnumerateObject())
-        {
-            if (listing.Value.ValueKind != JsonValueKind.Object)
-                continue;
-
-            var priceCents = GetLong(listing.Value, "converted_price") ?? GetLong(listing.Value, "price");
-            if (priceCents is null)
-                continue;
-
-            var feeCents = GetLong(listing.Value, "converted_fee") ?? GetLong(listing.Value, "fee") ?? 0;
-            var total = (priceCents.Value + feeCents) / 100m;
-            if (total <= 0)
-                continue;
-
-            if (lowest is null || total < lowest)
-                lowest = total;
-        }
-
-        return lowest;
+        if (_ownsHttpClient)
+            _http.Dispose();
     }
-
-    private string? ExtractIconUrl(JsonElement root)
-    {
-        if (!root.TryGetProperty("assets", out var assets)
-            || assets.ValueKind != JsonValueKind.Object
-            || !assets.TryGetProperty(_appId.ToString(), out var app)
-            || app.ValueKind != JsonValueKind.Object)
-            return null;
-
-        foreach (var context in app.EnumerateObject())
-        {
-            if (context.Value.ValueKind != JsonValueKind.Object)
-                continue;
-
-            foreach (var asset in context.Value.EnumerateObject())
-            {
-                var icon = GetString(asset.Value, "icon_url_large") ?? GetString(asset.Value, "icon_url");
-                if (!string.IsNullOrEmpty(icon))
-                    return icon;
-            }
-        }
-
-        return null;
-    }
-
-    private static long? GetLong(JsonElement element, string property)
-    {
-        if (!element.TryGetProperty(property, out var value))
-            return null;
-
-        return value.ValueKind switch
-        {
-            JsonValueKind.Number when value.TryGetInt64(out var n) => n,
-            JsonValueKind.String when long.TryParse(value.GetString(), out var s) => s,
-            _ => null
-        };
-    }
-
-    private static string? GetString(JsonElement element, string property)
-        => element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()
-            : null;
 }

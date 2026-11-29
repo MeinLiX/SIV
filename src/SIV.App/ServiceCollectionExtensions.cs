@@ -72,6 +72,8 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IInventoryService, InventoryService>();
 
         services.AddSingleton<IPriceRepository, PriceRepository>();
+        services.AddSingleton<ISteamMarketRateLimiter>(sp =>
+            new AdaptiveRateLimiter(sp.GetRequiredService<ISettingsService>()));
         services.AddSingleton<IPriceProvider, SteamMarketPriceProvider>();
         services.AddSingleton<IPricingService, PricingService>();
 

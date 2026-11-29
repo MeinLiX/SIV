@@ -35,6 +35,6 @@ public static partial class SteamIconUrl
         return $"{absolute}/{size}";
     }
 
-    [GeneratedRegex(@"/\d+fx?\d*x\d+f?/?$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"/\d+f?x\d+f?/?$", RegexOptions.IgnoreCase)]
     private static partial Regex SteamImageSizeRegex();
 }

@@ -70,8 +70,9 @@
         </Grid>
 
         <StackPanel Grid.Row="2" Margin="16,4" Spacing="6">
-            <InfoBar Severity="Error" IsClosable="True" IsOpen="True"
-                     Visibility="{x:Bind ViewModel.ErrorMessage, Mode=OneWay, Converter={StaticResource NullToVis}}"
+            <InfoBar Severity="Error" IsClosable="True"
+                     IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
+                     Closed="ErrorBar_Closed"
                      Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}" />
             <ProgressBar Maximum="{x:Bind ViewModel.PricingTotal, Mode=OneWay}"
                          Value="{x:Bind ViewModel.PricingProgress, Mode=OneWay}"

@@ -70,8 +70,11 @@
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                        HorizontalAlignment="Center" TextWrapping="Wrap" />
 
-            <InfoBar x:Name="ErrorBar" IsOpen="False" Severity="Error" IsClosable="True"
-                     Visibility="{x:Bind ViewModel.ErrorMessage, Mode=OneWay, Converter={StaticResource NullToVis}}"
+            <InfoBar x:Name="ErrorBar"
+                     IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
+                     Severity="Error"
+                     IsClosable="True"
+                     Closed="ErrorBar_Closed"
                      Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}" />
         </StackPanel>
     </ScrollViewer>

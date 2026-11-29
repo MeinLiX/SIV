@@ -12,6 +12,7 @@ internal static class NativeWindowMethods
     internal const int SW_SHOWNOACTIVATE = 4;
 
     private const int WM_GETMINMAXINFO = 0x0024;
+    private const int WM_NCDESTROY = 0x0082;
     private const int GWLP_WNDPROC = -4;
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -53,6 +54,11 @@ internal static class NativeWindowMethods
                 return 0;
             }
 
+            if (msg == WM_NCDESTROY && SubclassedWindows.Remove(hWnd, out var destroyed))
+            {
+                return CallWindowProc(destroyed.Prev, hWnd, msg, wParam, lParam);
+            }
+
             return SubclassedWindows.TryGetValue(hWnd, out var e)
                 ? CallWindowProc(e.Prev, hWnd, msg, wParam, lParam)
                 : 0;
@@ -60,6 +66,15 @@ internal static class NativeWindowMethods
 
         var prev = SetWindowLongPtr(hwnd, GWLP_WNDPROC, Marshal.GetFunctionPointerForDelegate(newProc));
         SubclassedWindows[hwnd] = (newProc, prev, minWidth, minHeight);
+    }
+
+    internal static void RemoveMinWindowSize(Window window)
+    {
+        var hwnd = WindowNative.GetWindowHandle(window);
+        if (SubclassedWindows.Remove(hwnd, out var entry))
+        {
+            SetWindowLongPtr(hwnd, GWLP_WNDPROC, entry.Prev);
+        }
     }
 
     internal static PointInt32 GetClientOrigin(nint hwnd)

@@ -1,4 +1,5 @@
 <Page
+    x:Name="RootPage"
     x:Class="SIV.App.Pages.InventoryGroupDetailPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -7,6 +8,7 @@
 
     <Page.Resources>
         <converters:BoolToVisibilityConverter x:Key="BoolToVis" />
+        <converters:DecimalFormatConverter x:Key="DecimalFormat" />
         <converters:StringToImageSourceConverter x:Key="StringToImageSource" />
         <converters:HexStringToBrushConverter x:Key="HexToBrush" />
         <converters:HexToRadialGlowBrushConverter x:Key="HexToGlow" />
@@ -18,10 +20,15 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Padding="16" Spacing="8">
-            <TextBlock Text="{x:Bind ViewModel.GroupName, Mode=OneWay}"
-                       FontSize="20" FontWeight="SemiBold" />
-            <TextBlock Opacity="0.7">
+        <StackPanel Grid.Row="0" Padding="16,12" Spacing="4">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="&#xE72B;" FontFamily="Segoe MDL2 Assets"
+                        ToolTipService.ToolTip="Back" Padding="8,4"
+                        Command="{x:Bind ViewModel.GoBackCommand}" />
+                <TextBlock Text="{x:Bind ViewModel.GroupName, Mode=OneWay}"
+                           FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" />
+            </StackPanel>
+            <TextBlock Opacity="0.7" Margin="40,0,0,0">
                 <Run Text="{x:Bind ViewModel.Items.Count, Mode=OneWay}" />
                 <Run Text=" items" />
             </TextBlock>
@@ -35,6 +42,8 @@
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="80" />
                             <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
                         <Border Grid.Column="0" Width="80" Height="80" CornerRadius="6"
@@ -93,6 +102,27 @@
                             <TextBlock Text="{x:Bind KeychainSummary, Mode=OneWay}" Opacity="0.6"
                                        FontSize="11" TextTrimming="CharacterEllipsis"
                                        Visibility="{x:Bind HasKeychain, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                        </StackPanel>
+
+                        <TextBlock Grid.Column="2" VerticalAlignment="Center" FontWeight="SemiBold"
+                                   Text="{x:Bind PriceUsd, Mode=OneWay, Converter={StaticResource DecimalFormat}}"
+                                   ToolTipService.ToolTip="{x:Bind PriceUpdatedAtText, Mode=OneWay}"
+                                   Visibility="{x:Bind CanFetchPrice, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+
+                        <StackPanel Grid.Column="3" VerticalAlignment="Center" Orientation="Horizontal" Spacing="6">
+                            <TextBlock Text="{x:Bind CasketTotalPriceDisplay, Mode=OneWay}" FontSize="12" FontWeight="SemiBold"
+                                       Foreground="{ThemeResource SystemAccentColor}" VerticalAlignment="Center"
+                                       ToolTipService.ToolTip="Storage unit contents value"
+                                       Visibility="{x:Bind HasCasketTotalPrice, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                            <TextBlock Text="{x:Bind CasketItemCountDisplay, Mode=OneWay}" FontSize="12" Opacity="0.7"
+                                       VerticalAlignment="Center"
+                                       Visibility="{x:Bind HasCasketItems, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                            <Button Content="&#xE8A7;" FontFamily="Segoe MDL2 Assets"
+                                    ToolTipService.ToolTip="Open Casket"
+                                    Command="{Binding ElementName=RootPage, Path=ViewModel.OpenCasketItemCommand}"
+                                    CommandParameter="{Binding}"
+                                    VerticalAlignment="Center"
+                                    Visibility="{x:Bind IsCasket, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
                         </StackPanel>
                     </Grid>
                 </DataTemplate>

@@ -8,7 +8,7 @@ using System.Collections.ObjectModel;
 
 namespace SIV.UI.ViewModels;
 
-public partial class CasketDetailViewModel : ViewModelBase
+public partial class CasketDetailViewModel : ViewModelBase, IDisposable
 {
     private readonly INavigationService _navigation;
     private readonly IPricingService? _pricingService;
@@ -16,9 +16,11 @@ public partial class CasketDetailViewModel : ViewModelBase
     private readonly ISettingsService? _settingsService;
     private readonly Func<bool, CancellationToken, Task<IReadOnlyList<InventoryItem>>>? _reloadContentsAsync;
     private readonly uint _appId;
+    private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
     private List<InventoryItemViewModel> _allItems = [];
     private List<InventoryGroupViewModel> _allGroups = [];
     private CancellationTokenSource? _pricingCts;
+    private bool _disposed;
 
     [ObservableProperty]
     private string _casketName = string.Empty;
@@ -114,11 +116,23 @@ public partial class CasketDetailViewModel : ViewModelBase
         SetContents(contents ?? []);
 
         if (_pricingService is not null && _allItems.Count > 0)
-            _ = LoadCachedPricesAsync().ContinueWith(t =>
-            {
-                if (t.Exception?.InnerException is { } ex)
-                    ErrorMessage = ex.Message;
-            }, TaskContinuationOptions.OnlyOnFaulted);
+            _ = LoadCachedPricesSafeAsync();
+    }
+
+    private async Task LoadCachedPricesSafeAsync()
+    {
+        try
+        {
+            await LoadCachedPricesAsync();
+        }
+        catch (Exception ex)
+        {
+            if (_disposed) return;
+            if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
+                _uiContext.Post(_ => { if (!_disposed) ErrorMessage = ex.Message; }, null);
+            else
+                ErrorMessage = ex.Message;
+        }
     }
 
     private async Task LoadCachedPricesAsync()
@@ -132,11 +146,20 @@ public partial class CasketDetailViewModel : ViewModelBase
         if (names.Count == 0) return;
 
         var cached = await _pricingService!.LoadCachedPricesAsync(names);
+        if (_disposed || cached.Count == 0) return;
+
+        var applied = false;
         foreach (var result in cached)
         {
             if (result.PriceUSD is { } price)
-                ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt);
+            {
+                PropagatePrice(result.MarketHashName, price, result.UpdatedAt);
+                applied = true;
+            }
         }
+
+        if (applied)
+            UpdateSummary();
     }
 
     [RelayCommand]
@@ -376,9 +399,9 @@ public partial class CasketDetailViewModel : ViewModelBase
             .Select(CreateVm)
             .ToList();
 
-        _allGroups = contents
-            .GroupBy(i => i.GroupKey)
-            .Select(g => new InventoryGroupViewModel(g.Select(CreateVm)))
+        _allGroups = _allItems
+            .GroupBy(vm => vm.Source.GroupKey)
+            .Select(g => new InventoryGroupViewModel(g))
             .OrderByDescending(g => g.Count)
             .ToList();
 
@@ -398,6 +421,12 @@ public partial class CasketDetailViewModel : ViewModelBase
 
     private void ApplyPriceToAll(string marketHashName, decimal price, DateTime? updatedAt = null)
     {
+        PropagatePrice(marketHashName, price, updatedAt);
+        UpdateSummary();
+    }
+
+    private void PropagatePrice(string marketHashName, decimal price, DateTime? updatedAt = null)
+    {
         foreach (var i in _allItems.Where(i => i.MarketHashName == marketHashName))
         {
             i.PriceUsd = price;
@@ -406,13 +435,7 @@ public partial class CasketDetailViewModel : ViewModelBase
         foreach (var g in _allGroups.Where(g => g.MarketHashName == marketHashName))
         {
             g.UpdatePrice(price);
-            foreach (var gi in g.Items)
-            {
-                gi.PriceUsd = price;
-                gi.PriceUpdatedAt = updatedAt;
-            }
         }
-        UpdateSummary();
     }
 
     private void UpdateSummary()
@@ -437,12 +460,30 @@ public partial class CasketDetailViewModel : ViewModelBase
         }
 
         PriceSummary.Update(totalItems, pricedItems, totalValue, "USD", groupedCount: groupedCount);
-        OnTotalPriceChanged?.Invoke(totalValue);
+
+        var unfilteredTotalValue = _allItems.Where(i => i.PriceUsd.HasValue).Sum(i => i.PriceUsd!.Value);
+        OnTotalPriceChanged?.Invoke(unfilteredTotalValue);
     }
 
     [RelayCommand]
     private void GoBack()
     {
         _navigation.GoBack();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        OnTotalPriceChanged = null;
+
+        var cts = _pricingCts;
+        _pricingCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
     }
 }

@@ -91,6 +91,12 @@ public partial class InventoryItemViewModel : ObservableObject
     [ObservableProperty]
     private decimal? _priceUsd;
 
+    partial void OnPriceUsdChanged(decimal? value)
+    {
+        OnPropertyChanged(nameof(PriceDisplayText));
+        OnPropertyChanged(nameof(HasPrice));
+    }
+
     [ObservableProperty]
     private DateTime? _priceUpdatedAt;
 

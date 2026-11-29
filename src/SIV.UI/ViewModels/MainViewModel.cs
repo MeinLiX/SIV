@@ -70,11 +70,19 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task ShowStartScreenAsync()
     {
-        var accounts = await _auth.GetSavedAccountsAsync();
-        if (accounts.Count > 0)
-            ShowAccountPicker();
-        else
+        try
+        {
+            var accounts = await _auth.GetSavedAccountsAsync();
+            if (accounts.Count > 0)
+                ShowAccountPicker();
+            else
+                ShowLogin();
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
             ShowLogin();
+        }
     }
 
     private void ShowAccountPicker()
@@ -96,12 +104,27 @@ public partial class MainViewModel : ViewModelBase
         _navigation.NavigateTo(loginVm);
     }
 
-    private async void OnLoginSuccess()
+    private void OnLoginSuccess()
     {
-        IsLoggedIn = true;
-        SteamId = _auth.CurrentSteamId;
-        await LoadProfileAsync();
-        ShowGameSelector();
+        _ = OnLoginSuccessAsync();
+    }
+
+    private async Task OnLoginSuccessAsync()
+    {
+        try
+        {
+            IsLoggedIn = true;
+            SteamId = _auth.CurrentSteamId;
+            await LoadProfileAsync();
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+        finally
+        {
+            ShowGameSelector();
+        }
     }
 
     private async Task LoadProfileAsync()
@@ -166,12 +189,19 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task CheckForUpdateAsync()
     {
-        var update = await _updateService.CheckForUpdateAsync();
-        if (update is not null)
+        try
         {
-            _pendingUpdate = update;
-            UpdateVersion = update.NewVersion;
-            UpdateAvailable = true;
+            var update = await _updateService.CheckForUpdateAsync();
+            if (update is not null)
+            {
+                _pendingUpdate = update;
+                UpdateVersion = update.NewVersion;
+                UpdateAvailable = true;
+            }
+        }
+        catch
+        {
+            // Non-critical update check; swallow network/GitHub errors
         }
     }
 

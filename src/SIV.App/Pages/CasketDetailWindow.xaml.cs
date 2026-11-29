@@ -6,6 +6,7 @@ namespace SIV.App.Pages;
 public sealed partial class CasketDetailWindow : Window
 {
     private static readonly HashSet<CasketDetailWindow> OpenWindows = [];
+    private Action<ElementTheme>? _themeChangedHandler;
 
     public CasketDetailViewModel ViewModel { get; }
 
@@ -30,7 +31,8 @@ public sealed partial class CasketDetailWindow : Window
         if (Content is FrameworkElement root)
         {
             root.RequestedTheme = App.CurrentTheme;
-            App.ThemeChanged += theme => root.RequestedTheme = theme;
+            _themeChangedHandler = theme => root.RequestedTheme = theme;
+            App.ThemeChanged += _themeChangedHandler;
         }
 
         OpenWindows.Add(this);
@@ -45,5 +47,14 @@ public sealed partial class CasketDetailWindow : Window
     {
         OpenWindows.Remove(this);
         Closed -= CasketDetailWindow_Closed;
+
+        if (_themeChangedHandler is not null)
+        {
+            App.ThemeChanged -= _themeChangedHandler;
+            _themeChangedHandler = null;
+        }
+
+        NativeWindowMethods.RemoveMinWindowSize(this);
+        ViewModel.Dispose();
     }
 }

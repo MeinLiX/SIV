@@ -35,6 +35,8 @@ public class SteamIconUrlTests
     }
 
     [Theory]
+    [InlineData("https://community.fastly.steamstatic.com/economy/image/abc123/256x256")]
+    [InlineData("https://community.fastly.steamstatic.com/economy/image/abc123/330x330/")]
     [InlineData("https://community.fastly.steamstatic.com/economy/image/abc123/360fx360f")]
     [InlineData("https://community.fastly.steamstatic.com/economy/image/abc123/360fx360f/")]
     public void Normalize_AbsoluteSteamEconomyUrlWithExistingSize_DoesNotDuplicateSize(string input)

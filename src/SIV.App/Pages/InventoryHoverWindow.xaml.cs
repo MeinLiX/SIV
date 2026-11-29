@@ -30,6 +30,7 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
     private readonly nint _hwnd;
     private readonly AppWindow _appWindow;
     private readonly InventoryHoverWindowMode _mode;
+    private Action<ElementTheme>? _themeChangedHandler;
     private double _maxAvailableHeight = 720;
 
     public event EventHandler<bool>? HoverStateChanged;
@@ -50,13 +51,25 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         ConfigureMode();
 
         RootHitTarget.RequestedTheme = App.CurrentTheme;
-        App.ThemeChanged += theme => RootHitTarget.RequestedTheme = theme;
+        _themeChangedHandler = theme => RootHitTarget.RequestedTheme = theme;
+        App.ThemeChanged += _themeChangedHandler;
+        Closed += InventoryHoverWindow_Closed;
 
         RootHitTarget.PointerEntered += (_, _) => HoverStateChanged?.Invoke(this, true);
         RootHitTarget.PointerExited += (_, _) => HoverStateChanged?.Invoke(this, false);
 
         Activate();
         _appWindow.Hide();
+    }
+
+    private void InventoryHoverWindow_Closed(object sender, WindowEventArgs args)
+    {
+        Closed -= InventoryHoverWindow_Closed;
+        if (_themeChangedHandler is not null)
+        {
+            App.ThemeChanged -= _themeChangedHandler;
+            _themeChangedHandler = null;
+        }
     }
 
     public void SetItem(InventoryItemViewModel item)

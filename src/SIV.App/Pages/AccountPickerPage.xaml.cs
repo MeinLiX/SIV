@@ -36,4 +36,9 @@ public sealed partial class AccountPickerPage : Page
         if (sender is Button { Tag: SavedAccount account })
             ViewModel.RemoveAccountCommand.Execute(account);
     }
+
+    private void ErrorBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearError();
+    }
 }

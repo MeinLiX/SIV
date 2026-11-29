@@ -9,7 +9,7 @@ using System.Collections.ObjectModel;
 
 namespace SIV.UI.ViewModels;
 
-public partial class InventoryViewModel : ViewModelBase
+public partial class InventoryViewModel : ViewModelBase, IDisposable
 {
     private readonly IGCServiceFactory _gcFactory;
     private readonly IPricingService _pricingService;
@@ -20,6 +20,7 @@ public partial class InventoryViewModel : ViewModelBase
     private bool _shouldAutoLoadOnActivate;
     private IReadOnlyList<InventoryItem> _allItems = [];
     private CancellationTokenSource? _pricingCts;
+    private bool _disposed;
 
     public Action<CasketDetailViewModel>? ShowCasketDialog { get; set; }
 
@@ -101,8 +102,8 @@ public partial class InventoryViewModel : ViewModelBase
         _appId = appId;
         _shouldAutoLoadOnActivate = autoLoadOnActivate;
 
-        _pricingService.OnProgressChanged += progress => OnPricingProgress(progress);
-        _pricingService.OnPriceFetched += result => OnSinglePriceFetched(result);
+        _pricingService.OnProgressChanged += OnPricingProgress;
+        _pricingService.OnPriceFetched += OnSinglePriceFetched;
         Sort.PropertyChanged += (_, _) => ApplyFilter();
         PropertyChanged += (_, e) =>
         {
@@ -282,21 +283,22 @@ public partial class InventoryViewModel : ViewModelBase
         foreach (var group in Groups.Where(g => g.MarketHashName == marketHashName))
         {
             group.UpdatePrice(price);
-            foreach (var gi in group.Items)
-            {
-                gi.PriceUsd = price;
-                gi.PriceUpdatedAt = updatedAt;
-            }
         }
     }
 
     [RelayCommand]
     private async Task OpenCasketAsync(InventoryGroupViewModel group, CancellationToken ct)
     {
-        var casketItem = group.Items.FirstOrDefault(i => i.IsCasket);
-        if (casketItem is null) return;
+        var caskets = group.Items.Where(i => i.IsCasket).ToList();
+        if (caskets.Count == 0) return;
 
-        await OpenCasketItemAsync(casketItem, ct);
+        if (caskets.Count == 1)
+        {
+            await OpenCasketItemAsync(caskets[0], ct);
+            return;
+        }
+
+        OpenGroupDetails(group);
     }
 
     [RelayCommand]
@@ -323,7 +325,10 @@ public partial class InventoryViewModel : ViewModelBase
             {
                 item.CasketTotalPriceUsd = total > 0 ? total : null;
                 foreach (var g in Groups.Where(g => g.IsCasketGroup && g.Items.Contains(item)))
-                    g.CasketTotalPriceUsd = g.Items.Where(i => i.CasketTotalPriceUsd.HasValue).Sum(i => i.CasketTotalPriceUsd!.Value);
+                {
+                    var groupSum = g.Items.Where(i => i.CasketTotalPriceUsd.HasValue).Sum(i => i.CasketTotalPriceUsd!.Value);
+                    g.CasketTotalPriceUsd = groupSum > 0 ? groupSum : null;
+                }
                 UpdateSummary();
             };
 
@@ -356,9 +361,9 @@ public partial class InventoryViewModel : ViewModelBase
 
         var vm = new InventoryGroupDetailViewModel(
             group.Name,
-            group.Items.Select(i => i.Source).ToList(),
+            group.Items.ToList(),
             _navigation,
-            _gcFactory.GetItemDefinitionProvider(_appId));
+            OpenCasketItemAsync);
         _navigation.NavigateTo(vm);
     }
 
@@ -444,14 +449,9 @@ public partial class InventoryViewModel : ViewModelBase
 
         Items = new ObservableCollection<InventoryItemViewModel>(itemVms);
 
-        var grouped = _allItems
-            .Where(i => i.ContainedInCasketId == 0)
-            .GroupBy(i => i.GroupKey)
-            .Select(g =>
-            {
-                var vms = g.Select(CreateVm);
-                return new InventoryGroupViewModel(vms);
-            })
+        var grouped = itemVms
+            .GroupBy(vm => vm.Source.GroupKey)
+            .Select(g => new InventoryGroupViewModel(g))
             .OrderByDescending(g => g.Count)
             .ToList();
 
@@ -572,21 +572,41 @@ public partial class InventoryViewModel : ViewModelBase
 
     private void OnPricingProgress(PriceFetchProgress progress)
     {
+        if (_disposed) return;
+
         if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => ApplyPricingProgress(progress), null);
+            _uiContext.Post(_ => { if (!_disposed) ApplyPricingProgress(progress); }, null);
         else
             ApplyPricingProgress(progress);
     }
 
     private void OnSinglePriceFetched(PriceResult result)
     {
-        if (result.PriceUSD is not { } price)
+        if (_disposed || result.PriceUSD is not { } price)
             return;
 
         if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt), null);
+            _uiContext.Post(_ => { if (!_disposed) ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt); }, null);
         else
             ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        _pricingService.OnProgressChanged -= OnPricingProgress;
+        _pricingService.OnPriceFetched -= OnSinglePriceFetched;
+        ShowCasketDialog = null;
+
+        var cts = _pricingCts;
+        _pricingCts = null;
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
     }
 
     private void ApplyPricingProgress(PriceFetchProgress progress)

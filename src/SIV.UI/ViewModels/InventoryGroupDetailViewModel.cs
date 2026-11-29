@@ -10,6 +10,7 @@ namespace SIV.UI.ViewModels;
 public partial class InventoryGroupDetailViewModel : ViewModelBase
 {
     private readonly INavigationService _navigation;
+    private readonly Func<InventoryItemViewModel, CancellationToken, Task>? _openCasketItemAsync;
 
     [ObservableProperty]
     private string _groupName = string.Empty;
@@ -32,6 +33,27 @@ public partial class InventoryGroupDetailViewModel : ViewModelBase
 
         Items = new ObservableCollection<InventoryItemViewModel>(items.Select(i =>
             InventoryViewModel.CreateViewModel(i, itemDefs, iconByDefIndex)));
+    }
+
+    public InventoryGroupDetailViewModel(
+        string groupName,
+        IReadOnlyList<InventoryItemViewModel> existingItems,
+        INavigationService navigation,
+        Func<InventoryItemViewModel, CancellationToken, Task>? openCasketItemAsync = null)
+    {
+        _navigation = navigation;
+        _openCasketItemAsync = openCasketItemAsync;
+        GroupName = groupName;
+        Items = new ObservableCollection<InventoryItemViewModel>(existingItems);
+    }
+
+    [RelayCommand]
+    private async Task OpenCasketItemAsync(InventoryItemViewModel item, CancellationToken ct)
+    {
+        if (_openCasketItemAsync is null || !item.IsCasket)
+            return;
+
+        await _openCasketItemAsync(item, ct);
     }
 
     [RelayCommand]

@@ -6,11 +6,12 @@ using SIV.Domain.Enums;
 
 namespace SIV.UI.ViewModels;
 
-public partial class LoginViewModel : ViewModelBase
+public partial class LoginViewModel : ViewModelBase, IDisposable
 {
     private readonly IAuthService _auth;
     private readonly Action _onLoginSuccess;
     private readonly Action? _onCancel;
+    private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
     private CancellationTokenSource? _qrCts;
 
     [ObservableProperty]
@@ -114,9 +115,8 @@ public partial class LoginViewModel : ViewModelBase
     private async Task LoginViaQrAsync(CancellationToken ct)
     {
         ErrorMessage = null;
-        _qrCts?.Cancel();
-        _qrCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var linkedCt = _qrCts.Token;
+        ReplaceQrCts(ct);
+        var linkedCt = _qrCts!.Token;
 
         IsQrMode = true;
         IsBusy = true;
@@ -126,7 +126,11 @@ public partial class LoginViewModel : ViewModelBase
         {
             var result = await _auth.LoginViaQrAsync(url =>
             {
-                QrCodePngBytes = GenerateQrPng(url);
+                var pngBytes = GenerateQrPng(url);
+                if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
+                    _uiContext.Post(_ => QrCodePngBytes = pngBytes, null);
+                else
+                    QrCodePngBytes = pngBytes;
             }, linkedCt);
 
             if (result.Type == AuthResultType.Success)
@@ -158,7 +162,7 @@ public partial class LoginViewModel : ViewModelBase
     [RelayCommand]
     private void CancelQr()
     {
-        _qrCts?.Cancel();
+        CancelAndDisposeQrCts();
         IsQrMode = false;
         QrCodePngBytes = null;
         StatusText = null;
@@ -167,7 +171,28 @@ public partial class LoginViewModel : ViewModelBase
     [RelayCommand]
     private void CancelLogin()
     {
+        CancelAndDisposeQrCts();
         _onCancel?.Invoke();
+    }
+
+    private void ReplaceQrCts(CancellationToken ct)
+    {
+        CancelAndDisposeQrCts();
+        _qrCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    }
+
+    private void CancelAndDisposeQrCts()
+    {
+        var old = _qrCts;
+        _qrCts = null;
+        if (old is null) return;
+        try { old.Cancel(); } catch { }
+        old.Dispose();
+    }
+
+    public void Dispose()
+    {
+        CancelAndDisposeQrCts();
     }
 
     private static byte[] GenerateQrPng(string url)

@@ -52,6 +52,46 @@ public sealed partial class InventoryPage : Page
         window.Activate();
     }
 
+    private void ErrorBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearError();
+    }
+
+    private void OpenGroupedCasket_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement button || button.DataContext is not InventoryGroupViewModel group)
+            return;
+
+        var caskets = group.Items.Where(i => i.IsCasket).ToList();
+        if (caskets.Count == 0)
+            return;
+
+        if (caskets.Count == 1)
+        {
+            ViewModel.OpenCasketItemCommand.Execute(caskets[0]);
+            return;
+        }
+
+        var flyout = new MenuFlyout();
+        foreach (var casket in caskets)
+        {
+            var label = !string.IsNullOrWhiteSpace(casket.CustomName) ? casket.CustomName : casket.Name;
+            var details = new List<string>(2);
+            if (!string.IsNullOrEmpty(casket.CasketItemCountDisplay))
+                details.Add(casket.CasketItemCountDisplay);
+            if (!string.IsNullOrEmpty(casket.CasketTotalPriceDisplay))
+                details.Add(casket.CasketTotalPriceDisplay);
+
+            var text = details.Count > 0 ? $"{label} ({string.Join(", ", details)})" : label;
+            var item = new MenuFlyoutItem { Text = text };
+            var captured = casket;
+            item.Click += (_, _) => ViewModel.OpenCasketItemCommand.Execute(captured);
+            flyout.Items.Add(item);
+        }
+
+        flyout.ShowAt(button);
+    }
+
     private void InventoryItem_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
         if (sender is not FrameworkElement element || element.DataContext is not InventoryItemViewModel item)
@@ -87,6 +127,10 @@ public sealed partial class InventoryPage : Page
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         base.OnNavigatedFrom(e);
+        _hoverCloseTimer.Stop();
+        CancelAndDisposeIconResolutionCts();
+        if (ViewModel is not null)
+            ViewModel.ShowCasketDialog = null;
         DisposeHoverWindows();
     }
 
@@ -139,7 +183,7 @@ public sealed partial class InventoryPage : Page
 
     private void ShowHoverWindows(InventoryItemViewModel item, FrameworkElement anchor)
     {
-        _iconResolutionCts?.Cancel();
+        CancelAndDisposeIconResolutionCts();
 
         EnsureHoverWindows();
 
@@ -284,13 +328,22 @@ public sealed partial class InventoryPage : Page
 
     private void CloseHoverWindows()
     {
-        _iconResolutionCts?.Cancel();
+        CancelAndDisposeIconResolutionCts();
         _previewWindow?.HideWindow();
         _appliedWindow?.HideWindow();
         _originsWindow?.HideWindow();
         _containerDropsWindow?.HideWindow();
         _hoverAnchor = null;
         _isPointerOverHoverWindow = false;
+    }
+
+    private void CancelAndDisposeIconResolutionCts()
+    {
+        var old = _iconResolutionCts;
+        _iconResolutionCts = null;
+        if (old is null) return;
+        try { old.Cancel(); } catch { }
+        old.Dispose();
     }
 
     private void DisposeHoverWindows()

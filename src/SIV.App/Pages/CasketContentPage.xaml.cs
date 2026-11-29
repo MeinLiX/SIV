@@ -22,4 +22,9 @@ public sealed partial class CasketContentPage : Page
             Bindings.Update();
         }
     }
+
+    private void ErrorBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearError();
+    }
 }

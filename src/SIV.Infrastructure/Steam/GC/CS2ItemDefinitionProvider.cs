@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using SIV.Application.Interfaces;
 using SIV.Domain.Entities;
+using System.Collections.Concurrent;
 
 namespace SIV.Infrastructure.Steam.GC;
 
@@ -9,7 +10,10 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     public uint AppId => CS2GameDefinition.CS2AppId;
     private readonly Lazy<CS2ItemsGameSchema> _schema;
     private readonly Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>> _containerDropMap;
-    private readonly Dictionary<string, string> _iconHashCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Lazy<Dictionary<string, List<ItemOriginInfo>>> _originMap;
+    private readonly Lazy<Dictionary<string, int>> _paintIdsByInternalName;
+    private readonly ConcurrentDictionary<string, string> _iconHashCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<uint, IReadOnlyList<PaintKitInfo>> _weaponPaintKitsCache = new();
 
     private static readonly Dictionary<int, string> RarityColorKeys = new()
     {
@@ -197,13 +201,24 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         [526] = "weapon_knife_kukri",
     };
 
-    private Lazy<Dictionary<string, List<ItemOriginInfo>>> _originMap;
-
     public CS2ItemDefinitionProvider(ILogger<CS2ItemDefinitionProvider> logger)
     {
         _schema = new Lazy<CS2ItemsGameSchema>(() => LoadSchema(logger), LazyThreadSafetyMode.ExecutionAndPublication);
         _originMap = new Lazy<Dictionary<string, List<ItemOriginInfo>>>(() => BuildOriginMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
         _containerDropMap = new Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>>(() => BuildContainerDropMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
+        _paintIdsByInternalName = new Lazy<Dictionary<string, int>>(
+            () => _schema.Value.PaintKitInternalNames.ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase),
+            LazyThreadSafetyMode.ExecutionAndPublication);
+    }
+
+    internal CS2ItemDefinitionProvider(CS2ItemsGameSchema schema)
+    {
+        _schema = new Lazy<CS2ItemsGameSchema>(() => schema, LazyThreadSafetyMode.ExecutionAndPublication);
+        _originMap = new Lazy<Dictionary<string, List<ItemOriginInfo>>>(() => BuildOriginMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
+        _containerDropMap = new Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>>(() => BuildContainerDropMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
+        _paintIdsByInternalName = new Lazy<Dictionary<string, int>>(
+            () => _schema.Value.PaintKitInternalNames.ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase),
+            LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public string? GetItemName(uint defIndex)
@@ -267,7 +282,7 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
 
         var prefix = $"{starPrefix}{qualityPrefix}";
 
-        if (keychainId > 0)
+        if (defIndex == 1355 && keychainId > 0)
         {
             var keychainName = GetKeychainName(keychainId);
             return string.IsNullOrWhiteSpace(keychainName)
@@ -328,6 +343,10 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
 
         // Stock/Normal quality items without a paint kit (excluding vanilla knives 500..526).
         if (quality == 0 && paintIndex == 0 && !IsKnife(defIndex) && defIndex < 500)
+            return true;
+
+        // Schema-derived untradable/non-marketable definitions (medals, coins, passes, tools with "cannot trade").
+        if (_schema.Value.NonMarketableDefIndices.Contains((int)defIndex))
             return true;
 
         return false;
@@ -679,8 +698,7 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     private Dictionary<int, IReadOnlyList<ContainerDropInfo>> BuildContainerDropMap(CS2ItemsGameSchema schema)
     {
         var map = new Dictionary<int, IReadOnlyList<ContainerDropInfo>>();
-        var paintIdsByInternalName = schema.PaintKitInternalNames
-            .ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase);
+        var paintIdsByInternalName = _paintIdsByInternalName.Value;
         var stickerIdsByInternalName = schema.StickerKitInternalNames
             .ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase);
         var defIndexByEntityName = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
@@ -858,6 +876,11 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
 
     public IReadOnlyList<PaintKitInfo> GetPaintKitsForWeapon(uint defIndex)
     {
+        return _weaponPaintKitsCache.GetOrAdd(defIndex, ComputePaintKitsForWeapon);
+    }
+
+    private IReadOnlyList<PaintKitInfo> ComputePaintKitsForWeapon(uint defIndex)
+    {
         if (!WeaponEntityNames.TryGetValue(defIndex, out var entityName))
             return [];
 
@@ -879,8 +902,7 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
             return result.OrderBy(p => p.Name).ToList();
         }
 
-        var paintIdsByInternalName = schema.PaintKitInternalNames
-            .ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase);
+        var paintIdsByInternalName = _paintIdsByInternalName.Value;
 
         foreach (var (_, entries) in schema.ClientLootLists)
         {

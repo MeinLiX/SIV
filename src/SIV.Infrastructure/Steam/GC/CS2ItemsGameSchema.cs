@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+using System.Net;
 
 namespace SIV.Infrastructure.Steam.GC;
 
@@ -24,462 +24,537 @@ internal sealed class CS2ItemsGameSchema
     public Dictionary<int, CaseItemInfo> CaseItems { get; } = [];
     public Dictionary<string, ItemSetEntry> ItemSets { get; } = [];
     public Dictionary<int, string> GraffitiTints { get; } = [];
+    public HashSet<int> NonMarketableDefIndices { get; } = [];
 
     private Dictionary<int, string> PaintKitLocKeys { get; } = [];
     private Dictionary<int, string> StickerKitLocKeys { get; } = [];
     private Dictionary<int, string> KeychainLocKeys { get; } = [];
     private Dictionary<int, string> ItemLocKeys { get; } = [];
 
-    private static readonly Regex QuotedTokenRegex = new("\"([^\"]*)\"", RegexOptions.Compiled);
+    private const string LocalizationFileName = "csgo_english.txt";
+    private const string LocalizationUrl =
+        "https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/refs/heads/master/game/csgo/pak01_dir/resource/csgo_english.txt";
+
+    private static readonly TimeSpan LocalizationCacheMaxAge = TimeSpan.FromHours(24);
+    private static readonly string CacheDir =
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV", "cache");
+
+    private static readonly HttpClient SharedHttp = CreateHttpClient();
+    private static int _localizationRefreshInFlight;
+
+    private static readonly HashSet<string> KnownUntradablePrefabNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "collectible_untradable",
+        "prestige_coin",
+        "operation_coin",
+        "quest_prefab",
+        "hands",
+        "campaign_prefab",
+        "tournament_journal_prefab"
+    };
+
+    private static HttpClient CreateHttpClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            AutomaticDecompression = DecompressionMethods.All
+        };
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = TimeSpan.FromSeconds(20)
+        };
+    }
 
     public static CS2ItemsGameSchema Load(string path)
+        => Load(path, localizationPath: null, allowBackgroundRefresh: true);
+
+    internal static CS2ItemsGameSchema Load(string path, string? localizationPath, bool allowBackgroundRefresh)
     {
         var schema = new CS2ItemsGameSchema();
-        using var reader = File.OpenText(path);
+        ParseSinglePass(path, schema);
 
-        var stack = new List<string>();
-        string? pendingKey = null;
-
-        while (reader.ReadLine() is { } line)
+        var resolvedLocPath = localizationPath ?? ResolveCachedLocalizationPath(allowBackgroundRefresh);
+        if (resolvedLocPath is not null)
         {
-            var trimmed = line.Trim();
-            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("//", StringComparison.Ordinal))
+            var localization = LoadLocalizationFromFile(resolvedLocPath);
+            if (localization.Count > 0)
             {
-                continue;
+                ApplyLocalization(schema, localization);
+                ApplyOriginLocalization(schema, localization);
             }
-
-            if (trimmed == "{")
-            {
-                if (!string.IsNullOrEmpty(pendingKey))
-                {
-                    stack.Add(pendingKey);
-                    pendingKey = null;
-                }
-
-                continue;
-            }
-
-            if (trimmed == "}")
-            {
-                pendingKey = null;
-                if (stack.Count > 0)
-                {
-                    stack.RemoveAt(stack.Count - 1);
-                }
-
-                continue;
-            }
-
-            var matches = QuotedTokenRegex.Matches(trimmed);
-            if (matches.Count == 1)
-            {
-                pendingKey = matches[0].Groups[1].Value;
-                continue;
-            }
-
-            if (matches.Count < 2)
-            {
-                continue;
-            }
-
-            var key = matches[0].Groups[1].Value;
-            var value = matches[1].Groups[1].Value;
-
-            if (stack.Count < 2 || !string.Equals(stack[0], "items_game", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            if (stack.Count == 3 && stack[1] == "graffiti_tints" && key == "id" && int.TryParse(value, out var tintId))
-            {
-                schema.GraffitiTints.TryAdd(tintId, HumanizeTintName(stack[2]));
-                continue;
-            }
-
-            if (stack.Count == 3 && stack[1] == "colors" && key == "hex_color")
-            {
-                schema.RarityColors[stack[2]] = value;
-                continue;
-            }
-
-            if (stack.Count == 3 && stack[1] == "qualities")
-            {
-                if (key == "value" && int.TryParse(value, out var qualVal))
-                {
-                }
-                else if (key == "hexColor")
-                {
-                }
-            }
-
-            if (stack.Count == 3 && stack[1] == "items" && int.TryParse(stack[2], out var itemDefIndex))
-            {
-                if (key == "item_name")
-                {
-                    schema.ItemLocKeys[itemDefIndex] = value;
-                    schema.Items[itemDefIndex] = HumanizeSchemaName(value);
-                }
-                else if (key == "image_inventory")
-                {
-                    schema.ItemImagePaths[itemDefIndex] = value;
-                }
-
-            }
-
-            if (stack.Count != 3)
-            {
-                continue;
-            }
-
-            if (!int.TryParse(stack[2], out var id))
-            {
-                continue;
-            }
-
-            switch (stack[1])
-            {
-                case "paint_kits":
-                    if (key is "description_tag")
-                    {
-                        schema.PaintKitLocKeys[id] = value.TrimStart('#');
-                        schema.PaintKits[id] = SelectBetterName(schema.PaintKits.GetValueOrDefault(id), value);
-                    }
-                    else if (key is "name")
-                    {
-                        schema.PaintKits.TryAdd(id, HumanizeSchemaName(value));
-                        schema.PaintKitInternalNames.TryAdd(id, value);
-                    }
-                    else if (key is "description_string")
-                    {
-                        schema.PaintKits.TryAdd(id, HumanizeSchemaName(value));
-                    }
-                    break;
-                case "sticker_kits":
-                    if (key is "item_name")
-                    {
-                        schema.StickerKitLocKeys[id] = value.TrimStart('#');
-                        schema.StickerKits[id] = SelectBetterName(schema.StickerKits.GetValueOrDefault(id), value);
-                    }
-                    else if (key is "name")
-                    {
-                        schema.StickerKits.TryAdd(id, HumanizeSchemaName(value));
-                        schema.StickerKitInternalNames.TryAdd(id, value);
-                    }
-                    else if (key is "sticker_material")
-                    {
-                        schema.StickerKitMaterials.TryAdd(id, value);
-                    }
-                    break;
-                case "keychain_definitions":
-                    if (key is "loc_name")
-                    {
-                        schema.KeychainLocKeys[id] = value.TrimStart('#');
-                        schema.Keychains[id] = SelectBetterName(schema.Keychains.GetValueOrDefault(id), value);
-                    }
-                    else if (key is "name")
-                    {
-                        schema.Keychains.TryAdd(id, HumanizeSchemaName(value));
-                    }
-                    else if (key is "image_inventory")
-                    {
-                        schema.KeychainImagePaths.TryAdd(id, value);
-                    }
-                    break;
-            }
-        }
-
-        ParseQualityColors(path, schema);
-        ParseOriginData(path, schema);
-
-        var localization = LoadLocalization();
-        if (localization.Count > 0)
-        {
-            ApplyLocalization(schema, localization);
-            ApplyOriginLocalization(schema, localization);
         }
 
         return schema;
     }
 
-    private static void ParseQualityColors(string path, CS2ItemsGameSchema schema)
+    private static void ParseSinglePass(string path, CS2ItemsGameSchema schema)
     {
         using var reader = File.OpenText(path);
-        var stack = new List<string>();
+
+        var stack = new List<string>(8);
         string? pendingKey = null;
-        int currentQualityValue = -1;
+
+        // Quality block state (items_game -> qualities -> <name>)
+        var currentQualityValue = -1;
         string? currentQualityHex = null;
 
-        while (reader.ReadLine() is { } line)
-        {
-            var trimmed = line.Trim();
-            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("//", StringComparison.Ordinal))
-                continue;
+        // Prefab inheritance & cannot-trade tracking (items_game -> prefabs -> <name>)
+        var prefabParents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var untradablePrefabs = new HashSet<string>(KnownUntradablePrefabNames, StringComparer.OrdinalIgnoreCase);
 
-            if (trimmed == "{")
-            {
-                if (!string.IsNullOrEmpty(pendingKey))
-                {
-                    stack.Add(pendingKey);
-                    pendingKey = null;
-                }
-                continue;
-            }
-
-            if (trimmed == "}")
-            {
-                if (stack.Count == 3 && stack[1] == "qualities" && currentQualityValue >= 0 && currentQualityHex is not null)
-                {
-                    schema.QualityColors[currentQualityValue] = currentQualityHex;
-                }
-                currentQualityValue = -1;
-                currentQualityHex = null;
-
-                pendingKey = null;
-                if (stack.Count > 0)
-                    stack.RemoveAt(stack.Count - 1);
-                continue;
-            }
-
-            var matches = QuotedTokenRegex.Matches(trimmed);
-            if (matches.Count == 1)
-            {
-                pendingKey = matches[0].Groups[1].Value;
-                continue;
-            }
-
-            if (matches.Count < 2)
-                continue;
-
-            var key = matches[0].Groups[1].Value;
-            var value = matches[1].Groups[1].Value;
-
-            if (stack.Count == 3 && stack[0] == "items_game" && stack[1] == "qualities")
-            {
-                if (key == "value" && int.TryParse(value, out var v))
-                    currentQualityValue = v;
-                else if (key == "hexColor")
-                    currentQualityHex = value;
-            }
-        }
-    }
-
-    private static void ParseOriginData(string path, CS2ItemsGameSchema schema)
-    {
-        using var reader = File.OpenText(path);
-        var stack = new List<string>();
-        string? pendingKey = null;
-
+        // Item block state (items_game -> items -> <defIndex>)
         var currentItemDefIndex = -1;
         string? currentItemLocKey = null;
         string? currentItemName = null;
         string? currentItemIcon = null;
         string? currentItemPrefab = null;
-        int currentItemSeries = -1;
-        string? currentItemSetTag = null;
+        var currentItemSeries = -1;
+        var currentItemCannotTrade = false;
+        var itemPrefabLinks = new List<(int DefIndex, string? Prefab, bool CannotTrade)>();
 
-        var currentSetName = "";
+        // Item set block state (items_game -> item_sets -> <setName>)
+        var currentSetName = string.Empty;
         string? currentSetLocKey = null;
         var currentSetItems = new List<string>();
 
         while (reader.ReadLine() is { } line)
         {
-            var trimmed = line.Trim();
-            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("//", StringComparison.Ordinal))
+            var trimmed = line.AsSpan().Trim();
+            if (trimmed.IsEmpty || trimmed.StartsWith("//", StringComparison.Ordinal))
                 continue;
 
-            if (trimmed == "{")
+            if (trimmed.Length == 1)
             {
-                if (!string.IsNullOrEmpty(pendingKey))
+                if (trimmed[0] == '{')
                 {
-                    stack.Add(pendingKey);
+                    if (!string.IsNullOrEmpty(pendingKey))
+                    {
+                        stack.Add(pendingKey);
+                        if (stack.Count == 3 && stack[0] == "items_game")
+                        {
+                            if (stack[1] == "items" && int.TryParse(pendingKey, out var di))
+                            {
+                                currentItemDefIndex = di;
+                                currentItemLocKey = null;
+                                currentItemName = null;
+                                currentItemIcon = null;
+                                currentItemPrefab = null;
+                                currentItemSeries = -1;
+                                currentItemCannotTrade = false;
+                            }
+                            else if (stack[1] == "item_sets")
+                            {
+                                currentSetName = pendingKey;
+                                currentSetLocKey = null;
+                                currentSetItems.Clear();
+                            }
+                            else if (stack[1] == "qualities")
+                            {
+                                currentQualityValue = -1;
+                                currentQualityHex = null;
+                            }
+                        }
+                        pendingKey = null;
+                    }
+                    continue;
+                }
+
+                if (trimmed[0] == '}')
+                {
+                    if (stack.Count == 3 && stack[0] == "items_game")
+                    {
+                        var section = stack[1];
+                        if (section == "qualities")
+                        {
+                            if (currentQualityValue >= 0 && currentQualityHex is not null)
+                                schema.QualityColors[currentQualityValue] = currentQualityHex;
+
+                            currentQualityValue = -1;
+                            currentQualityHex = null;
+                        }
+                        else if (section == "items" && currentItemDefIndex >= 0)
+                        {
+                            if (currentItemSeries >= 0 &&
+                                (currentItemPrefab is "weapon_case" or "weapon_case_base" or "weapon_case_souvenirpkg"
+                                    or "weapon_case_selfopening_collection"
+                                    || currentItemName?.StartsWith("crate_", StringComparison.Ordinal) == true))
+                            {
+                                var locKey = currentItemLocKey ?? currentItemName ?? $"Case #{currentItemDefIndex}";
+                                var icon = currentItemIcon ?? "econ/weapon_cases/weapon_case_generic";
+                                schema.CaseItems.TryAdd(currentItemDefIndex, new CaseItemInfo(locKey, icon, currentItemSeries));
+                            }
+
+                            if (currentItemCannotTrade || !string.IsNullOrEmpty(currentItemPrefab))
+                                itemPrefabLinks.Add((currentItemDefIndex, currentItemPrefab, currentItemCannotTrade));
+
+                            currentItemDefIndex = -1;
+                            currentItemLocKey = null;
+                            currentItemName = null;
+                            currentItemIcon = null;
+                            currentItemPrefab = null;
+                            currentItemSeries = -1;
+                            currentItemCannotTrade = false;
+                        }
+                        else if (section == "item_sets" && !string.IsNullOrEmpty(currentSetName))
+                        {
+                            if (currentSetLocKey is not null || currentSetItems.Count > 0)
+                            {
+                                schema.ItemSets.TryAdd(currentSetName, new ItemSetEntry(
+                                    currentSetLocKey ?? currentSetName,
+                                    [.. currentSetItems]));
+                            }
+                            currentSetName = string.Empty;
+                            currentSetLocKey = null;
+                            currentSetItems.Clear();
+                        }
+                    }
+
                     pendingKey = null;
+                    if (stack.Count > 0)
+                        stack.RemoveAt(stack.Count - 1);
+                    continue;
                 }
+            }
+
+            var tokenCount = TryParseQuotedTokens(trimmed, out var firstSpan, out var secondSpan);
+            if (tokenCount == 1)
+            {
+                pendingKey = firstSpan.ToString();
                 continue;
             }
 
-            if (trimmed == "}")
+            if (tokenCount < 2 || stack.Count < 2 || !string.Equals(stack[0], "items_game", StringComparison.Ordinal))
+                continue;
+
+            var topSection = stack[1];
+
+            if (stack.Count == 2)
             {
-                if (stack.Count == 3 && stack[1] == "items" && currentItemDefIndex >= 0)
+                if (topSection == "revolving_loot_lists" && int.TryParse(firstSpan, out var series))
+                    schema.RevolvingLootLists.TryAdd(series, secondSpan.ToString());
+
+                continue;
+            }
+
+            if (stack.Count == 3)
+            {
+                switch (topSection)
                 {
-                    if (currentItemSeries >= 0 &&
-                        (currentItemPrefab is "weapon_case" or "weapon_case_base" or "weapon_case_souvenirpkg"
-                            or "weapon_case_selfopening_collection" || currentItemName?.StartsWith("crate_", StringComparison.Ordinal) == true))
-                    {
-                        var locKey = currentItemLocKey ?? currentItemName ?? $"Case #{currentItemDefIndex}";
-                        var icon = currentItemIcon ?? "econ/weapon_cases/weapon_case_generic";
-                        schema.CaseItems.TryAdd(currentItemDefIndex, new CaseItemInfo(locKey, icon, currentItemSeries));
-                    }
-                    currentItemDefIndex = -1;
-                    currentItemLocKey = null;
-                    currentItemName = null;
-                    currentItemIcon = null;
-                    currentItemPrefab = null;
-                    currentItemSeries = -1;
-                    currentItemSetTag = null;
+                    case "qualities":
+                        if (firstSpan.Equals("value", StringComparison.Ordinal) && int.TryParse(secondSpan, out var qv))
+                            currentQualityValue = qv;
+                        else if (firstSpan.Equals("hexColor", StringComparison.Ordinal))
+                            currentQualityHex = secondSpan.ToString();
+                        break;
+
+                    case "colors":
+                        if (firstSpan.Equals("hex_color", StringComparison.Ordinal))
+                            schema.RarityColors[stack[2]] = secondSpan.ToString();
+                        break;
+
+                    case "graffiti_tints":
+                        if (firstSpan.Equals("id", StringComparison.Ordinal) && int.TryParse(secondSpan, out var tintId))
+                            schema.GraffitiTints.TryAdd(tintId, HumanizeTintName(stack[2]));
+                        break;
+
+                    case "prefabs":
+                        if (firstSpan.Equals("prefab", StringComparison.Ordinal))
+                            prefabParents[stack[2]] = secondSpan.ToString();
+                        break;
+
+                    case "items":
+                        if (currentItemDefIndex >= 0)
+                        {
+                            if (firstSpan.Equals("item_name", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.ItemLocKeys[currentItemDefIndex] = val;
+                                schema.Items[currentItemDefIndex] = HumanizeSchemaName(val);
+                                currentItemLocKey = val;
+                            }
+                            else if (firstSpan.Equals("image_inventory", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.ItemImagePaths[currentItemDefIndex] = val;
+                                currentItemIcon = val;
+                            }
+                            else if (firstSpan.Equals("name", StringComparison.Ordinal))
+                            {
+                                currentItemName = secondSpan.ToString();
+                            }
+                            else if (firstSpan.Equals("prefab", StringComparison.Ordinal))
+                            {
+                                currentItemPrefab = secondSpan.ToString();
+                            }
+                        }
+                        break;
+
+                    case "paint_kits":
+                        if (int.TryParse(stack[2], out var paintId))
+                        {
+                            if (firstSpan.Equals("description_tag", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.PaintKitLocKeys[paintId] = val.TrimStart('#');
+                                schema.PaintKits[paintId] = SelectBetterName(schema.PaintKits.GetValueOrDefault(paintId), val);
+                            }
+                            else if (firstSpan.Equals("name", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.PaintKits.TryAdd(paintId, HumanizeSchemaName(val));
+                                schema.PaintKitInternalNames.TryAdd(paintId, val);
+                            }
+                            else if (firstSpan.Equals("description_string", StringComparison.Ordinal))
+                            {
+                                schema.PaintKits.TryAdd(paintId, HumanizeSchemaName(secondSpan.ToString()));
+                            }
+                        }
+                        break;
+
+                    case "sticker_kits":
+                        if (int.TryParse(stack[2], out var stickerId))
+                        {
+                            if (firstSpan.Equals("item_name", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.StickerKitLocKeys[stickerId] = val.TrimStart('#');
+                                schema.StickerKits[stickerId] = SelectBetterName(schema.StickerKits.GetValueOrDefault(stickerId), val);
+                            }
+                            else if (firstSpan.Equals("name", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.StickerKits.TryAdd(stickerId, HumanizeSchemaName(val));
+                                schema.StickerKitInternalNames.TryAdd(stickerId, val);
+                            }
+                            else if (firstSpan.Equals("sticker_material", StringComparison.Ordinal))
+                            {
+                                schema.StickerKitMaterials.TryAdd(stickerId, secondSpan.ToString());
+                            }
+                        }
+                        break;
+
+                    case "keychain_definitions":
+                        if (int.TryParse(stack[2], out var keychainId))
+                        {
+                            if (firstSpan.Equals("loc_name", StringComparison.Ordinal))
+                            {
+                                var val = secondSpan.ToString();
+                                schema.KeychainLocKeys[keychainId] = val.TrimStart('#');
+                                schema.Keychains[keychainId] = SelectBetterName(schema.Keychains.GetValueOrDefault(keychainId), val);
+                            }
+                            else if (firstSpan.Equals("name", StringComparison.Ordinal))
+                            {
+                                schema.Keychains.TryAdd(keychainId, HumanizeSchemaName(secondSpan.ToString()));
+                            }
+                            else if (firstSpan.Equals("image_inventory", StringComparison.Ordinal))
+                            {
+                                schema.KeychainImagePaths.TryAdd(keychainId, secondSpan.ToString());
+                            }
+                        }
+                        break;
+
+                    case "client_loot_lists":
+                        var listName = stack[2];
+                        if (!schema.ClientLootLists.TryGetValue(listName, out var entries))
+                        {
+                            entries = [];
+                            schema.ClientLootLists[listName] = entries;
+                        }
+                        entries.Add(firstSpan.ToString());
+                        break;
+
+                    case "item_sets":
+                        if (!string.IsNullOrEmpty(currentSetName) && firstSpan.Equals("name", StringComparison.Ordinal))
+                            currentSetLocKey = secondSpan.ToString();
+                        break;
                 }
 
-                if (stack.Count == 3 && stack[1] == "item_sets" && !string.IsNullOrEmpty(currentSetName))
-                {
-                    if (currentSetLocKey is not null || currentSetItems.Count > 0)
-                    {
-                        schema.ItemSets.TryAdd(currentSetName, new ItemSetEntry(
-                            currentSetLocKey ?? currentSetName,
-                            [.. currentSetItems]));
-                    }
-                    currentSetName = "";
-                    currentSetLocKey = null;
-                    currentSetItems.Clear();
-                }
-
-                pendingKey = null;
-                if (stack.Count > 0)
-                    stack.RemoveAt(stack.Count - 1);
                 continue;
             }
 
-            var matches = QuotedTokenRegex.Matches(trimmed);
-            if (matches.Count == 1)
+            // stack.Count >= 4
+            if (topSection == "items" && currentItemDefIndex >= 0)
             {
-                pendingKey = matches[0].Groups[1].Value;
-
-                if (stack.Count == 2 && stack[1] == "items" && int.TryParse(pendingKey, out var di))
-                    currentItemDefIndex = di;
-                else if (stack.Count == 2 && stack[1] == "item_sets")
-                    currentSetName = pendingKey;
-                continue;
-            }
-
-            if (matches.Count < 2)
-                continue;
-
-            var key = matches[0].Groups[1].Value;
-            var value = matches[1].Groups[1].Value;
-
-            if (stack.Count < 2 || stack[0] != "items_game")
-                continue;
-
-            if (stack.Count == 2 && stack[1] == "revolving_loot_lists" && int.TryParse(key, out var series))
-            {
-                schema.RevolvingLootLists.TryAdd(series, value);
-                continue;
-            }
-
-            if (stack.Count == 3 && stack[1] == "client_loot_lists")
-            {
-                var listName = stack[2];
-                if (!schema.ClientLootLists.TryGetValue(listName, out var entries))
-                {
-                    entries = [];
-                    schema.ClientLootLists[listName] = entries;
-                }
-                entries.Add(key);
-                continue;
-            }
-
-            if (stack.Count == 3 && stack[1] == "items" && currentItemDefIndex >= 0)
-            {
-                if (key == "item_name") currentItemLocKey = value;
-                else if (key == "name") currentItemName = value;
-                else if (key == "image_inventory") currentItemIcon = value;
-                else if (key == "prefab") currentItemPrefab = value;
-                continue;
-            }
-
-            if (stack.Count >= 4 && stack[1] == "items" && currentItemDefIndex >= 0)
-            {
-                if (key == "value" && stack[^1] == "set supply crate series" && int.TryParse(value, out var sv))
+                if (firstSpan.Equals("value", StringComparison.Ordinal)
+                    && stack[^1] == "set supply crate series"
+                    && int.TryParse(secondSpan, out var sv))
                 {
                     currentItemSeries = sv;
                 }
-                if (key == "tag_value" && stack[^1] == "ItemSet")
+                else if (stack.Count == 4
+                    && stack[3] == "attributes"
+                    && firstSpan.Equals("cannot trade", StringComparison.Ordinal)
+                    && secondSpan.Equals("1", StringComparison.Ordinal))
                 {
-                    currentItemSetTag = value;
+                    currentItemCannotTrade = true;
                 }
-                continue;
             }
-
-            if (stack.Count == 3 && stack[1] == "item_sets" && !string.IsNullOrEmpty(currentSetName))
+            else if (topSection == "prefabs"
+                && stack.Count == 4
+                && stack[3] == "attributes"
+                && firstSpan.Equals("cannot trade", StringComparison.Ordinal)
+                && secondSpan.Equals("1", StringComparison.Ordinal))
             {
-                if (key == "name") currentSetLocKey = value;
-                continue;
+                untradablePrefabs.Add(stack[2]);
             }
-
-            if (stack.Count == 4 && stack[1] == "item_sets" && stack[3] == "items")
+            else if (topSection == "item_sets" && stack.Count == 4 && stack[3] == "items")
             {
-                currentSetItems.Add(key);
-                continue;
+                currentSetItems.Add(firstSpan.ToString());
             }
         }
+
+        ResolveNonMarketableItems(schema, prefabParents, untradablePrefabs, itemPrefabLinks);
+    }
+
+    private static void ResolveNonMarketableItems(
+        CS2ItemsGameSchema schema,
+        Dictionary<string, string> prefabParents,
+        HashSet<string> untradablePrefabs,
+        List<(int DefIndex, string? Prefab, bool CannotTrade)> itemPrefabLinks)
+    {
+        var prefabCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        bool IsPrefabUntradable(string prefabSpec, int depth = 0)
+        {
+            if (depth > 8 || string.IsNullOrWhiteSpace(prefabSpec))
+                return false;
+
+            if (prefabCache.TryGetValue(prefabSpec, out var cached))
+                return cached;
+
+            var result = false;
+            foreach (var token in prefabSpec.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (untradablePrefabs.Contains(token))
+                {
+                    result = true;
+                    break;
+                }
+
+                if (prefabParents.TryGetValue(token, out var parentSpec) && IsPrefabUntradable(parentSpec, depth + 1))
+                {
+                    result = true;
+                    break;
+                }
+            }
+
+            prefabCache[prefabSpec] = result;
+            return result;
+        }
+
+        foreach (var (defIndex, prefab, cannotTrade) in itemPrefabLinks)
+        {
+            if (cannotTrade || (prefab is not null && IsPrefabUntradable(prefab)))
+                schema.NonMarketableDefIndices.Add(defIndex);
+        }
+    }
+
+    internal static int TryParseQuotedTokens(ReadOnlySpan<char> line, out ReadOnlySpan<char> first, out ReadOnlySpan<char> second)
+    {
+        first = default;
+        second = default;
+
+        var pos = 0;
+        if (!TryReadNextQuotedToken(line, ref pos, out first))
+            return 0;
+
+        if (!TryReadNextQuotedToken(line, ref pos, out second))
+            return 1;
+
+        return 2;
+    }
+
+    private static bool TryReadNextQuotedToken(ReadOnlySpan<char> line, scoped ref int pos, out ReadOnlySpan<char> token)
+    {
+        token = default;
+
+        while (pos < line.Length)
+        {
+            var c = line[pos];
+            if (c == '/' && pos + 1 < line.Length && line[pos + 1] == '/')
+                return false;
+
+            if (c == '"')
+            {
+                var start = ++pos;
+                while (pos < line.Length)
+                {
+                    if (line[pos] == '\\' && pos + 1 < line.Length && line[pos + 1] == '"')
+                    {
+                        pos += 2;
+                        continue;
+                    }
+
+                    if (line[pos] == '"')
+                    {
+                        token = line[start..pos];
+                        pos++;
+                        return true;
+                    }
+
+                    pos++;
+                }
+
+                return false;
+            }
+
+            pos++;
+        }
+
+        return false;
     }
 
     private static void ApplyOriginLocalization(CS2ItemsGameSchema schema, Dictionary<string, string> localization)
     {
-        foreach (var (defIndex, caseInfo) in schema.CaseItems)
+        foreach (var defIndex in schema.CaseItems.Keys.ToList())
         {
+            var caseInfo = schema.CaseItems[defIndex];
             var locKey = caseInfo.LocKey.TrimStart('#');
             if (localization.TryGetValue(locKey, out var name) && !string.IsNullOrWhiteSpace(name))
-            {
                 schema.CaseItems[defIndex] = caseInfo with { LocKey = name };
-            }
         }
 
-        foreach (var (setName, setEntry) in schema.ItemSets)
+        foreach (var setName in schema.ItemSets.Keys.ToList())
         {
+            var setEntry = schema.ItemSets[setName];
             var locKey = setEntry.LocKey.TrimStart('#');
             if (localization.TryGetValue(locKey, out var name) && !string.IsNullOrWhiteSpace(name))
-            {
                 schema.ItemSets[setName] = setEntry with { LocKey = name };
-            }
         }
     }
 
-    private static Dictionary<string, string> LoadLocalization()
+    internal static Dictionary<string, string> LoadLocalizationFromFile(string locPath)
     {
         var localization = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        var locPath = DownloadAndCache("csgo_english.txt",
-            "https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/refs/heads/master/game/csgo/pak01_dir/resource/csgo_english.txt");
-
-        if (locPath is null)
-            return localization;
-
         using var reader = File.OpenText(locPath);
         var inTokens = false;
-        var depth = 0;
 
         while (reader.ReadLine() is { } line)
         {
-            var trimmed = line.Trim();
-            if (string.IsNullOrWhiteSpace(trimmed) || trimmed.StartsWith("//", StringComparison.Ordinal))
+            var trimmed = line.AsSpan().Trim();
+            if (trimmed.IsEmpty || trimmed.StartsWith("//", StringComparison.Ordinal))
                 continue;
 
-            if (trimmed == "{")
+            if (trimmed.Length == 1)
             {
-                depth++;
-                continue;
-            }
-
-            if (trimmed == "}")
-            {
-                if (inTokens) inTokens = false;
-                depth--;
+                if (trimmed[0] == '}' && inTokens)
+                    inTokens = false;
                 continue;
             }
 
-            var matches = QuotedTokenRegex.Matches(trimmed);
-            if (matches.Count == 1)
+            var tokenCount = TryParseQuotedTokens(trimmed, out var firstSpan, out var secondSpan);
+            if (tokenCount == 1)
             {
-                var val = matches[0].Groups[1].Value;
-                if (string.Equals(val, "Tokens", StringComparison.OrdinalIgnoreCase))
+                if (firstSpan.Equals("Tokens", StringComparison.OrdinalIgnoreCase))
                     inTokens = true;
                 continue;
             }
 
-            if (matches.Count >= 2 && inTokens)
+            if (tokenCount >= 2 && inTokens)
             {
-                var key = matches[0].Groups[1].Value;
-                var value = matches[1].Groups[1].Value;
-                localization[key] = value;
+                localization[firstSpan.ToString()] = secondSpan.ToString();
             }
         }
 
@@ -513,7 +588,7 @@ internal sealed class CS2ItemsGameSchema
                 schema.Items[id] = name;
         }
 
-        foreach (var (tintId, _) in schema.GraffitiTints)
+        foreach (var tintId in schema.GraffitiTints.Keys.ToList())
         {
             var locKey = $"Attrib_SprayTintValue_{tintId}";
             if (localization.TryGetValue(locKey, out var name) && !string.IsNullOrWhiteSpace(name))
@@ -521,18 +596,97 @@ internal sealed class CS2ItemsGameSchema
         }
     }
 
+    private static string? ResolveCachedLocalizationPath(bool allowBackgroundRefresh)
+    {
+        var cachedPath = Path.Combine(CacheDir, LocalizationFileName);
+        var hasValidCache = IsValidLocalizationFile(cachedPath);
+
+        if (hasValidCache)
+        {
+            if (allowBackgroundRefresh && (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachedPath)) >= LocalizationCacheMaxAge)
+                TriggerBackgroundLocalizationRefresh(cachedPath);
+
+            return cachedPath;
+        }
+
+        if (allowBackgroundRefresh)
+            TriggerBackgroundLocalizationRefresh(cachedPath);
+
+        return null;
+    }
+
+    private static bool IsValidLocalizationFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return false;
+
+            using var reader = File.OpenText(path);
+            var firstLine = reader.ReadLine() ?? string.Empty;
+            return !string.IsNullOrWhiteSpace(firstLine) && !firstLine.TrimStart().StartsWith('<');
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TriggerBackgroundLocalizationRefresh(string cachedPath)
+    {
+        if (Interlocked.CompareExchange(ref _localizationRefreshInFlight, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RefreshLocalizationCacheAsync(cachedPath, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _localizationRefreshInFlight, 0);
+            }
+        });
+    }
+
+    private static async Task RefreshLocalizationCacheAsync(string cachedPath, CancellationToken ct)
+    {
+        Directory.CreateDirectory(CacheDir);
+        var data = await SharedHttp.GetStringAsync(LocalizationUrl, ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(data) || data.AsSpan().TrimStart().StartsWith("<", StringComparison.Ordinal))
+            return;
+
+        var tempPath = $"{cachedPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(tempPath, data, ct).ConfigureAwait(false);
+            File.Move(tempPath, cachedPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            catch
+            {
+            }
+        }
+    }
+
     private static string SelectBetterName(string? existing, string candidate)
     {
         var normalized = HumanizeSchemaName(candidate);
         if (string.IsNullOrWhiteSpace(existing))
-        {
             return normalized;
-        }
 
         if (candidate.StartsWith('#') && !existing.Contains(' ', StringComparison.Ordinal))
-        {
             return normalized;
-        }
 
         return existing;
     }
@@ -606,47 +760,5 @@ internal sealed class CS2ItemsGameSchema
             "elite" => "Dual Berettas",
             _ => char.ToUpperInvariant(value[0]) + value[1..].ToLowerInvariant()
         };
-    }
-
-    private static readonly string CacheDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV", "cache");
-
-    private static string? DownloadAndCache(string fileName, string url)
-    {
-        var cachedPath = Path.Combine(CacheDir, fileName);
-        var maxAge = TimeSpan.FromHours(24);
-
-        if (File.Exists(cachedPath) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachedPath)) < maxAge)
-        {
-            var firstLine = File.ReadLines(cachedPath).FirstOrDefault() ?? "";
-            if (!firstLine.TrimStart().StartsWith('<'))
-                return cachedPath;
-        }
-
-        try
-        {
-            Directory.CreateDirectory(CacheDir);
-
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
-            var data = http.GetStringAsync(url).GetAwaiter().GetResult();
-
-            if (!string.IsNullOrWhiteSpace(data) && !data.TrimStart().StartsWith('<'))
-            {
-                File.WriteAllText(cachedPath, data);
-                return cachedPath;
-            }
-        }
-        catch
-        {
-        }
-
-        if (File.Exists(cachedPath))
-        {
-            var firstLine = File.ReadLines(cachedPath).FirstOrDefault() ?? "";
-            if (!firstLine.TrimStart().StartsWith('<'))
-                return cachedPath;
-        }
-
-        return null;
     }
 }

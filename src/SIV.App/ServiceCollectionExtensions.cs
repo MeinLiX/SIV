@@ -74,6 +74,9 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IPriceRepository, PriceRepository>();
         services.AddSingleton<ISteamMarketRateLimiter>(sp =>
             new AdaptiveRateLimiter(sp.GetRequiredService<ISettingsService>()));
+        services.AddSingleton(sp =>
+            new CsgoTraderPriceFeed(Path.Combine(appDataPath, "cache"),
+                sp.GetRequiredService<ILogger<CsgoTraderPriceFeed>>()));
         services.AddSingleton<IPriceProvider, SteamMarketPriceProvider>();
         services.AddSingleton<IPricingService, PricingService>();
 

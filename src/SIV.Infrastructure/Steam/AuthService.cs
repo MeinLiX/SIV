@@ -7,7 +7,7 @@ using SteamKit2.Authentication;
 
 namespace SIV.Infrastructure.Steam;
 
-public sealed class AuthService : IAuthService
+public sealed class AuthService : IAuthService, IDisposable
 {
     private readonly SteamConnectionService _connection;
     private readonly IAccountSessionStorage _accountStorage;
@@ -51,7 +51,7 @@ public sealed class AuthService : IAuthService
 
             var pollResult = await authSession.PollingWaitForResultAsync(ct);
 
-            _logonTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>();
+            _logonTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             _connection.User.LogOn(CreateLogOnDetails(pollResult.AccountName, pollResult.RefreshToken));
 
@@ -61,7 +61,7 @@ public sealed class AuthService : IAuthService
             {
                 _logger.LogInformation("Login successful for {Username}, SteamID: {SteamId}", pollResult.AccountName, _connection.SteamId);
                 _webSession.SetRefreshToken(pollResult.RefreshToken);
-                await SaveAccountSessionAsync(pollResult.AccountName, pollResult.RefreshToken);
+                await SaveAccountSessionAsync(pollResult.AccountName, pollResult.RefreshToken, ct);
                 return new AuthResult(AuthResultType.Success);
             }
 
@@ -108,7 +108,7 @@ public sealed class AuthService : IAuthService
 
             var pollResult = await authSession.PollingWaitForResultAsync(ct);
 
-            _logonTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>();
+            _logonTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             _connection.User.LogOn(CreateLogOnDetails(pollResult.AccountName, pollResult.RefreshToken));
 
@@ -118,7 +118,7 @@ public sealed class AuthService : IAuthService
             {
                 _logger.LogInformation("QR login successful for {Username}, SteamID: {SteamId}", pollResult.AccountName, _connection.SteamId);
                 _webSession.SetRefreshToken(pollResult.RefreshToken);
-                await SaveAccountSessionAsync(pollResult.AccountName, pollResult.RefreshToken);
+                await SaveAccountSessionAsync(pollResult.AccountName, pollResult.RefreshToken, ct);
                 return new AuthResult(AuthResultType.Success);
             }
 
@@ -149,7 +149,7 @@ public sealed class AuthService : IAuthService
             await connTask;
         }
 
-        _logonTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>();
+        _logonTcs = new TaskCompletionSource<SteamUser.LoggedOnCallback>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         _connection.User.LogOn(CreateLogOnDetails(accountName, refreshToken));
 
@@ -158,7 +158,7 @@ public sealed class AuthService : IAuthService
         if (result.Result == EResult.OK)
         {
             _webSession.SetRefreshToken(refreshToken);
-            await SaveAccountSessionAsync(accountName, refreshToken);
+            await SaveAccountSessionAsync(accountName, refreshToken, ct);
             return new AuthResult(AuthResultType.Success);
         }
 
@@ -179,9 +179,9 @@ public sealed class AuthService : IAuthService
         return Task.CompletedTask;
     }
 
-    private async Task SaveAccountSessionAsync(string accountName, string refreshToken)
+    private async Task SaveAccountSessionAsync(string accountName, string refreshToken, CancellationToken ct = default)
     {
-        var profile = await FetchProfileAsync();
+        var profile = await FetchProfileAsync(ct);
         var steamId = _connection.SteamId?.Render() ?? string.Empty;
         var account = new SavedAccount(
             accountName,
@@ -197,11 +197,33 @@ public sealed class AuthService : IAuthService
         if (_connection.SteamId is null)
             return null;
 
-        for (int i = 0; i < 10 && !ct.IsCancellationRequested; i++)
+        if (string.IsNullOrEmpty(_connection.PersonaName))
         {
-            if (!string.IsNullOrEmpty(_connection.PersonaName))
-                break;
-            await Task.Delay(500, ct);
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Handler()
+            {
+                if (!string.IsNullOrEmpty(_connection.PersonaName))
+                    tcs.TrySetResult();
+            }
+
+            _connection.PersonaStateUpdated += Handler;
+            try
+            {
+                if (string.IsNullOrEmpty(_connection.PersonaName))
+                {
+                    try
+                    {
+                        await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                    }
+                }
+            }
+            finally
+            {
+                _connection.PersonaStateUpdated -= Handler;
+            }
         }
 
         var name = _connection.PersonaName;
@@ -226,17 +248,25 @@ public sealed class AuthService : IAuthService
 
     private async Task WaitForConnectionAsync(CancellationToken ct)
     {
-        var tcs = new TaskCompletionSource();
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Handler() => tcs.TrySetResult();
         _connection.Connected += Handler;
         try
         {
-            await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            if (_connection.IsConnected)
+                return;
+
+            await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
         }
         finally
         {
             _connection.Connected -= Handler;
         }
+    }
+
+    public void Dispose()
+    {
+        _connection.LoggedOn -= OnLoggedOn;
     }
 
     private static SteamUser.LogOnDetails CreateLogOnDetails(string accountName, string refreshToken)

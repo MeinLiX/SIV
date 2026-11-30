@@ -13,7 +13,7 @@ using System.Text.RegularExpressions;
 
 namespace SIV.Infrastructure.Steam.GC;
 
-public sealed class CS2GCService : IGCService
+public sealed class CS2GCService : IGCService, IDisposable
 {
     private const uint CS2GcHelloVersion = 2000202;
     private const uint EMsgGCClientHello = 4006;
@@ -35,6 +35,9 @@ public sealed class CS2GCService : IGCService
     private readonly SteamWebSession _webSession;
     private readonly ILogger<CS2GCService> _logger;
     private readonly IItemDefinitionProvider? _itemDefs;
+    private readonly ISteamMarketRateLimiter? _rateLimiter;
+    private readonly SemaphoreSlim _casketLock = new(1, 1);
+    private readonly object _stateLock = new();
     private TaskCompletionSource<List<CSOEconItem>>? _inventoryTcs;
     private TaskCompletionSource<List<CSOEconItem>>? _casketTcs;
     private readonly List<CSOEconItem> _pendingCasketItems = [];
@@ -44,12 +47,18 @@ public sealed class CS2GCService : IGCService
     public uint AppId => CS2GameDefinition.CS2AppId;
     public bool IsConnected { get; private set; }
 
-    public CS2GCService(SteamConnectionService connection, SteamWebSession webSession, ILogger<CS2GCService> logger, IItemDefinitionProvider? itemDefs = null)
+    public CS2GCService(
+        SteamConnectionService connection,
+        SteamWebSession webSession,
+        ILogger<CS2GCService> logger,
+        IItemDefinitionProvider? itemDefs = null,
+        ISteamMarketRateLimiter? rateLimiter = null)
     {
         _connection = connection;
         _webSession = webSession;
         _logger = logger;
         _itemDefs = itemDefs;
+        _rateLimiter = rateLimiter;
     }
 
     private List<CSOEconItem>? _cachedItems;
@@ -68,8 +77,11 @@ public sealed class CS2GCService : IGCService
         }
 
         _logger.LogInformation("Connecting to CS2 Game Coordinator");
-        _cachedItems = null;
-        _allRawItems = null;
+        lock (_stateLock)
+        {
+            _cachedItems = null;
+            _allRawItems = null;
+        }
         _gcSubscription?.Dispose();
         _gcSubscription = _connection.CallbackManager.Subscribe<SteamGameCoordinator.MessageCallback>(OnGCMessage);
 
@@ -101,13 +113,37 @@ public sealed class CS2GCService : IGCService
             var stopGame = new ClientMsgProtobuf<CMsgClientGamesPlayed>(EMsg.ClientGamesPlayed);
             _connection.Client.Send(stopGame);
         }
+
         _gcSubscription?.Dispose();
         _gcSubscription = null;
-        _allRawItems = null;
-        _cachedItems = null;
-        _webApiByMarketHashName = null;
-        _webApiByBaseName = null;
-        IsConnected = false;
+
+        TaskCompletionSource<List<CSOEconItem>>? invTcs;
+        TaskCompletionSource<List<CSOEconItem>>? casketTcs;
+        CancellationTokenSource? retryCts;
+
+        lock (_stateLock)
+        {
+            invTcs = _inventoryTcs;
+            casketTcs = _casketTcs;
+            retryCts = _helloRetryCts;
+            _inventoryTcs = null;
+            _casketTcs = null;
+            _helloRetryCts = null;
+            _pendingCasketItems.Clear();
+            _allRawItems = null;
+            _cachedItems = null;
+            _webApiByMarketHashName = null;
+            _webApiByBaseName = null;
+            IsConnected = false;
+        }
+
+        try { retryCts?.Cancel(); } catch { }
+        retryCts?.Dispose();
+
+        var disconnectEx = new OperationCanceledException("Disconnected from CS2 Game Coordinator.");
+        invTcs?.TrySetException(disconnectEx);
+        casketTcs?.TrySetException(disconnectEx);
+
         return Task.CompletedTask;
     }
 
@@ -115,30 +151,43 @@ public sealed class CS2GCService : IGCService
     {
         _logger.LogInformation("Requesting CS2 inventory via GC");
 
-        if (_cachedItems != null)
+        List<CSOEconItem>? cached;
+        lock (_stateLock)
         {
-            var cached = _cachedItems;
+            cached = _cachedItems;
             _cachedItems = null;
+        }
+
+        if (cached != null)
+        {
             var inventoryItems = cached.Where(i => !IsContainedInCasket(i)).Select(MapToInventoryItem).ToList();
             ApplyAcquiredOrder(inventoryItems);
             _logger.LogInformation("Using cached items: {Total} total, {Filtered} in inventory ({Excluded} casket-contained excluded)",
                 cached.Count, inventoryItems.Count, cached.Count - inventoryItems.Count);
-            await EnrichFromWebApiAsync(inventoryItems);
+            await EnrichFromWebApiAsync(inventoryItems, ct).ConfigureAwait(false);
             return inventoryItems;
         }
 
-        _inventoryTcs = new TaskCompletionSource<List<CSOEconItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _helloRetryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        _ = SendGCHelloWithRetriesAsync(_helloRetryCts.Token);
+        var tcs = new TaskCompletionSource<List<CSOEconItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lock (_stateLock)
+        {
+            _inventoryTcs = tcs;
+            _helloRetryCts?.Cancel();
+            _helloRetryCts?.Dispose();
+            _helloRetryCts = retryCts;
+        }
+
+        _ = SendGCHelloWithRetriesAsync(tcs, retryCts.Token);
 
         try
         {
-            var items = await _inventoryTcs.Task.WaitAsync(GcRequestTimeout, ct);
+            var items = await tcs.Task.WaitAsync(GcRequestTimeout, ct).ConfigureAwait(false);
             var inventoryItems = items.Where(i => !IsContainedInCasket(i)).Select(MapToInventoryItem).ToList();
             ApplyAcquiredOrder(inventoryItems);
             _logger.LogInformation("Received {Total} items from GC, {Filtered} in inventory ({Excluded} casket-contained excluded)",
                 items.Count, inventoryItems.Count, items.Count - inventoryItems.Count);
-            await EnrichFromWebApiAsync(inventoryItems);
+            await EnrichFromWebApiAsync(inventoryItems, ct).ConfigureAwait(false);
             return inventoryItems;
         }
         catch (TimeoutException ex)
@@ -148,92 +197,148 @@ public sealed class CS2GCService : IGCService
         }
         finally
         {
-            _helloRetryCts?.Cancel();
-            _helloRetryCts?.Dispose();
-            _helloRetryCts = null;
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_inventoryTcs, tcs))
+                    _inventoryTcs = null;
+                if (ReferenceEquals(_helloRetryCts, retryCts))
+                    _helloRetryCts = null;
+            }
+            try { retryCts.Cancel(); } catch { }
+            retryCts.Dispose();
         }
     }
 
     public async Task<IReadOnlyList<InventoryItem>> RequestCasketContentsAsync(ulong casketId, bool forceRefresh = false, CancellationToken ct = default)
     {
-        if (!forceRefresh && _allRawItems is { Count: > 0 })
+        if (!forceRefresh)
         {
-            var cachedCasketItems = _allRawItems
-                .Where(i => IsContainedInCasket(i) && GetCasketIdFromAttributes(i) == casketId)
-                .ToList();
+            List<CSOEconItem>? cachedCasketItems = null;
+            lock (_stateLock)
+            {
+                if (_allRawItems is { Count: > 0 })
+                {
+                    cachedCasketItems = _allRawItems
+                        .Where(i => IsContainedInCasket(i) && GetCasketIdFromAttributes(i) == casketId)
+                        .ToList();
+                }
+            }
 
-            if (cachedCasketItems.Count > 0)
+            if (cachedCasketItems is { Count: > 0 })
             {
                 _logger.LogInformation(
                     "Found {Count} items for CasketId={CasketId} already in SO cache, skipping GC request",
                     cachedCasketItems.Count, casketId);
-                var nonTradableIds = new HashSet<ulong>();
-                var cachedMapped = cachedCasketItems.Select(i =>
-                {
-                    if (HasCannotTradeAttribute(i))
-                        nonTradableIds.Add(i.Id);
-                    var mapped = MapToInventoryItem(i);
-                    mapped.ContainedInCasketId = casketId;
-                    return mapped;
-                }).ToList();
-                ApplyAcquiredOrder(cachedMapped);
-                await EnrichItemsFromCachedWebApiAsync(cachedMapped, nonTradableIds);
-                return cachedMapped;
+                return MapAndEnrichCasketItems(cachedCasketItems, casketId);
             }
         }
 
-        _casketTcs = new TaskCompletionSource<List<CSOEconItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pendingCasketItems.Clear();
-
-        _logger.LogInformation("Requesting CS2 casket contents for CasketId={CasketId} via GC", casketId);
-        var msg = new ClientGCMsgProtobuf<CMsgCasketItem>(EMsgGCCasketItemLoadContents);
-        msg.Body.CasketItemId = casketId;
-        _connection.GameCoordinator.Send(msg, CS2GameDefinition.CS2AppId);
-
+        await _casketLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var items = await _casketTcs.Task.WaitAsync(GcRequestTimeout, ct);
-            if (_allRawItems is not null)
+            if (!forceRefresh)
             {
-                _allRawItems.RemoveAll(i => IsContainedInCasket(i) && GetCasketIdFromAttributes(i) == casketId);
-                _allRawItems.AddRange(items);
+                List<CSOEconItem>? cachedAfterWait = null;
+                lock (_stateLock)
+                {
+                    if (_allRawItems is { Count: > 0 })
+                    {
+                        cachedAfterWait = _allRawItems
+                            .Where(i => IsContainedInCasket(i) && GetCasketIdFromAttributes(i) == casketId)
+                            .ToList();
+                    }
+                }
+
+                if (cachedAfterWait is { Count: > 0 })
+                    return MapAndEnrichCasketItems(cachedAfterWait, casketId);
             }
-            var nonTradableIds = new HashSet<ulong>();
-            var casketMapped = items.Select(i =>
+
+            var casketTcs = new TaskCompletionSource<List<CSOEconItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_stateLock)
             {
-                if (HasCannotTradeAttribute(i))
-                    nonTradableIds.Add(i.Id);
-                var mapped = MapToInventoryItem(i);
-                mapped.ContainedInCasketId = casketId;
-                return mapped;
-            }).ToList();
-            ApplyAcquiredOrder(casketMapped);
-            await EnrichItemsFromCachedWebApiAsync(casketMapped, nonTradableIds);
-            return casketMapped;
+                _casketTcs = casketTcs;
+                _pendingCasketItems.Clear();
+            }
+
+            _logger.LogInformation("Requesting CS2 casket contents for CasketId={CasketId} via GC", casketId);
+            var msg = new ClientGCMsgProtobuf<CMsgCasketItem>(EMsgGCCasketItemLoadContents);
+            msg.Body.CasketItemId = casketId;
+            _connection.GameCoordinator.Send(msg, CS2GameDefinition.CS2AppId);
+
+            try
+            {
+                var items = await casketTcs.Task.WaitAsync(GcRequestTimeout, ct).ConfigureAwait(false);
+                lock (_stateLock)
+                {
+                    if (_allRawItems is not null)
+                    {
+                        _allRawItems.RemoveAll(i => IsContainedInCasket(i) && GetCasketIdFromAttributes(i) == casketId);
+                        _allRawItems.AddRange(items);
+                    }
+                }
+
+                return MapAndEnrichCasketItems(items, casketId);
+            }
+            catch (TimeoutException ex)
+            {
+                _logger.LogError(ex, "Timed out waiting for casket contents after {TimeoutSeconds}s", GcRequestTimeout.TotalSeconds);
+                throw new TimeoutException("Timed out waiting for casket contents from the Game Coordinator.", ex);
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    if (ReferenceEquals(_casketTcs, casketTcs))
+                        _casketTcs = null;
+                    _pendingCasketItems.Clear();
+                }
+            }
         }
-        catch (TimeoutException ex)
+        finally
         {
-            _logger.LogError(ex, "Timed out waiting for casket contents after {TimeoutSeconds}s", GcRequestTimeout.TotalSeconds);
-            throw new TimeoutException("Timed out waiting for casket contents from the Game Coordinator.", ex);
+            _casketLock.Release();
         }
     }
 
-    private async Task SendGCHelloWithRetriesAsync(CancellationToken ct)
+    private List<InventoryItem> MapAndEnrichCasketItems(List<CSOEconItem> items, ulong casketId)
     {
-        for (int attempt = 0; attempt < MaxHelloRetries; attempt++)
+        var nonTradableIds = new HashSet<ulong>();
+        var casketMapped = new List<InventoryItem>(items.Count);
+        foreach (var raw in items)
         {
-            if (ct.IsCancellationRequested || _inventoryTcs?.Task.IsCompleted == true)
-                return;
+            if (HasCannotTradeAttribute(raw))
+                nonTradableIds.Add(raw.Id);
+            var mapped = MapToInventoryItem(raw);
+            mapped.ContainedInCasketId = casketId;
+            casketMapped.Add(mapped);
+        }
+        ApplyAcquiredOrder(casketMapped);
+        EnrichItemsFromCachedWebApi(casketMapped, nonTradableIds);
+        return casketMapped;
+    }
 
-            if (attempt > 0)
+    private async Task SendGCHelloWithRetriesAsync(TaskCompletionSource<List<CSOEconItem>> targetTcs, CancellationToken ct)
+    {
+        try
+        {
+            for (int attempt = 0; attempt < MaxHelloRetries; attempt++)
             {
-                _logger.LogInformation("Retrying GC hello (attempt {Attempt}/{Max})", attempt + 1, MaxHelloRetries);
-                await Task.Delay(HelloRetryInterval, ct).ConfigureAwait(false);
-                if (_inventoryTcs?.Task.IsCompleted == true)
+                if (ct.IsCancellationRequested || targetTcs.Task.IsCompleted)
                     return;
-            }
 
-            SendGCHello();
+                if (attempt > 0)
+                {
+                    _logger.LogInformation("Retrying GC hello (attempt {Attempt}/{Max})", attempt + 1, MaxHelloRetries);
+                    await Task.Delay(HelloRetryInterval, ct).ConfigureAwait(false);
+                    if (targetTcs.Task.IsCompleted)
+                        return;
+                }
+
+                SendGCHello();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
     }
 
@@ -283,9 +388,16 @@ public sealed class CS2GCService : IGCService
                 HandleSOSingleObject(cb.Message);
                 break;
             default:
-                if (_casketTcs is not null && TryHandleCasketCache(cb.Message, emsg))
+                bool hasCasketRequest;
+                bool hasInventoryRequest;
+                lock (_stateLock)
+                {
+                    hasCasketRequest = _casketTcs is not null;
+                    hasInventoryRequest = _inventoryTcs is not null;
+                }
+                if (hasCasketRequest && TryHandleCasketCache(cb.Message, emsg))
                     break;
-                if (_inventoryTcs is not null && TryHandleSubscribedCache(cb.Message, emsg))
+                if (hasInventoryRequest && TryHandleSubscribedCache(cb.Message, emsg))
                     break;
 
                 _logger.LogInformation("Ignoring unsupported CS2 GC message {EMsg}", emsg);
@@ -342,9 +454,16 @@ public sealed class CS2GCService : IGCService
 
             if (msg.Body.Request == CasketContentsNotification)
             {
-                _logger.LogInformation("Casket contents notification received. Completing with {Count} pending items.", _pendingCasketItems.Count);
-                _casketTcs?.TrySetResult(new List<CSOEconItem>(_pendingCasketItems));
-                _pendingCasketItems.Clear();
+                List<CSOEconItem> snapshot;
+                TaskCompletionSource<List<CSOEconItem>>? tcs;
+                lock (_stateLock)
+                {
+                    snapshot = new List<CSOEconItem>(_pendingCasketItems);
+                    _pendingCasketItems.Clear();
+                    tcs = _casketTcs;
+                }
+                _logger.LogInformation("Casket contents notification received. Completing with {Count} pending items.", snapshot.Count);
+                tcs?.TrySetResult(snapshot);
             }
         }
         catch (Exception ex)
@@ -363,10 +482,19 @@ public sealed class CS2GCService : IGCService
             {
                 var item = ParseEconItem(msg.Body.ObjectData);
 
-                if (_casketTcs is { Task.IsCompleted: false })
+                var added = false;
+                lock (_stateLock)
                 {
-                    _pendingCasketItems.Add(item);
-                    _logger.LogInformation(
+                    if (_casketTcs is { Task.IsCompleted: false })
+                    {
+                        _pendingCasketItems.Add(item);
+                        added = true;
+                    }
+                }
+
+                if (added && _logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug(
                         "Casket item received via SO update: ItemId={Id}, DefIndex={DefIndex}",
                         item.Id, item.DefIndex);
                 }
@@ -401,7 +529,12 @@ public sealed class CS2GCService : IGCService
             if (items.Count > 0)
             {
                 _logger.LogInformation("Parsed {Count} casket items from GC message {EMsg}", items.Count, emsg);
-                _casketTcs?.TrySetResult(items);
+                TaskCompletionSource<List<CSOEconItem>>? tcs;
+                lock (_stateLock)
+                {
+                    tcs = _casketTcs;
+                }
+                tcs?.TrySetResult(items);
                 return true;
             }
 
@@ -437,8 +570,15 @@ public sealed class CS2GCService : IGCService
             fatal.Body.Country);
 
         var ex = new InvalidOperationException(message);
-        _inventoryTcs?.TrySetException(ex);
-        _casketTcs?.TrySetException(ex);
+        TaskCompletionSource<List<CSOEconItem>>? invTcs;
+        TaskCompletionSource<List<CSOEconItem>>? casketTcs;
+        lock (_stateLock)
+        {
+            invTcs = _inventoryTcs;
+            casketTcs = _casketTcs;
+        }
+        invTcs?.TrySetException(ex);
+        casketTcs?.TrySetException(ex);
     }
 
     private bool TryHandleSubscribedCache(IPacketGCMsg packetMsg, uint emsg)
@@ -487,20 +627,32 @@ public sealed class CS2GCService : IGCService
             }
 
             _logger.LogInformation("Parsed {Count} items from {Source}", allItems.Count, source);
-            _logger.LogDebug("Distinct econ attribute ids from {Source}: {Ids}",
-                source, string.Join(", ", allItems.SelectMany(i => i.Attribute).Select(a => a.DefIndex).Distinct().OrderBy(i => i)));
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Distinct econ attribute ids from {Source}: {Ids}",
+                    source, string.Join(", ", allItems.SelectMany(i => i.Attribute).Select(a => a.DefIndex).Distinct().OrderBy(i => i)));
+            }
 
-            _allRawItems = allItems;
+            TaskCompletionSource<List<CSOEconItem>>? invTcs;
+            lock (_stateLock)
+            {
+                _allRawItems = allItems;
+                invTcs = _inventoryTcs;
+                if (invTcs is null)
+                    _cachedItems = allItems;
+            }
 
-            if (_inventoryTcs != null)
-                _inventoryTcs.TrySetResult(allItems);
-            else
-                _cachedItems = allItems;
+            invTcs?.TrySetResult(allItems);
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to parse inventory items from {Source}", source);
-            _inventoryTcs?.TrySetException(ex);
+            TaskCompletionSource<List<CSOEconItem>>? invTcs;
+            lock (_stateLock)
+            {
+                invTcs = _inventoryTcs;
+            }
+            invTcs?.TrySetException(ex);
         }
     }
 
@@ -518,12 +670,12 @@ public sealed class CS2GCService : IGCService
         DateTimeOffset? tradeLockExpiresAt = null;
         int? graffitiUsesRemaining = null;
         int graffitiTintId = 0;
-        var stickerSlots = CreateStickerSlots();
-        var keychain = new KeychainBuilder();
+        StickerBuilder[]? stickerSlots = null;
+        KeychainBuilder? keychain = null;
 
         foreach (var attr in proto.Attribute)
         {
-            if (TryMapStickerAttribute(attr, stickerSlots))
+            if (TryMapStickerAttribute(attr, ref stickerSlots))
                 continue;
 
             switch (attr.DefIndex)
@@ -549,25 +701,25 @@ public sealed class CS2GCService : IGCService
                     isCasket = true;
                     break;
                 case 299:
-                    keychain.KeychainId = ReadAttributeInt32(attr);
+                    (keychain ??= new KeychainBuilder()).KeychainId = ReadAttributeInt32(attr);
                     break;
                 case 300:
-                    keychain.OffsetX = ReadAttributeFloat(attr);
+                    (keychain ??= new KeychainBuilder()).OffsetX = ReadAttributeFloat(attr);
                     break;
                 case 301:
-                    keychain.OffsetY = ReadAttributeFloat(attr);
+                    (keychain ??= new KeychainBuilder()).OffsetY = ReadAttributeFloat(attr);
                     break;
                 case 302:
-                    keychain.OffsetZ = ReadAttributeFloat(attr);
+                    (keychain ??= new KeychainBuilder()).OffsetZ = ReadAttributeFloat(attr);
                     break;
                 case 306:
-                    keychain.Seed = ReadAttributeInt32(attr);
+                    (keychain ??= new KeychainBuilder()).Seed = ReadAttributeInt32(attr);
                     break;
                 case 314:
-                    keychain.HighlightId = ReadAttributeInt32(attr);
+                    (keychain ??= new KeychainBuilder()).HighlightId = ReadAttributeInt32(attr);
                     break;
                 case 321:
-                    keychain.StickerId = ReadAttributeInt32(attr);
+                    (keychain ??= new KeychainBuilder()).StickerId = ReadAttributeInt32(attr);
                     break;
                 case 75:
                     var tradableAfterSec = (long)(uint)ReadAttributeInt32(attr);
@@ -591,26 +743,31 @@ public sealed class CS2GCService : IGCService
         var baseName = _itemDefs?.GetItemName(defIndex) ?? $"Item #{defIndex}";
         string skinName;
 
-        var stickerKitId = stickerSlots[0].StickerId;
+        var stickerKitId = stickerSlots?[0]?.StickerId ?? 0;
         var itemStickerKitId = IsStickerTypeItem(defIndex) ? stickerKitId : 0;
-        if (defIndex == 1355 && keychain.KeychainId > 0)
-            skinName = _itemDefs?.GetKeychainName(keychain.KeychainId) ?? $"#{keychain.KeychainId}";
+        var attachedKeychainId = keychain?.KeychainId ?? 0;
+        var itemKeychainId = defIndex == 1355 ? attachedKeychainId : 0;
+        if (itemKeychainId > 0)
+            skinName = _itemDefs?.GetKeychainName(itemKeychainId) ?? $"#{itemKeychainId}";
         else if (paintIndex == 0 && itemStickerKitId > 0)
             skinName = _itemDefs?.GetStickerKitName(itemStickerKitId) ?? $"#{itemStickerKitId}";
         else
             skinName = _itemDefs?.GetPaintKitName(paintIndex) ?? string.Empty;
 
-        _logger.LogDebug(
-            "Item {Id}: DefIndex={DefIndex}, PaintIndex={PaintIndex}, StickerKit={StickerKit}, KeychainId={KeychainId}, SkinName='{SkinName}', BaseName='{BaseName}'",
-            proto.Id, defIndex, paintIndex, stickerKitId, keychain.KeychainId, skinName, baseName);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "Item {Id}: DefIndex={DefIndex}, PaintIndex={PaintIndex}, StickerKit={StickerKit}, KeychainId={KeychainId}, SkinName='{SkinName}', BaseName='{BaseName}'",
+                proto.Id, defIndex, paintIndex, stickerKitId, attachedKeychainId, skinName, baseName);
+        }
 
         var effectiveQuality = (hasKillEater && proto.Quality != 12) ? 9 : proto.Quality;
         var marketHashName = _itemDefs is CS2ItemDefinitionProvider cs2Defs
-            ? cs2Defs.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, keychain.KeychainId, graffitiTintId, effectiveQuality) ?? string.Empty
-            : _itemDefs?.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, keychain.KeychainId, graffitiTintId) ?? string.Empty;
+            ? cs2Defs.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, itemKeychainId, graffitiTintId, effectiveQuality) ?? string.Empty
+            : _itemDefs?.GetMarketHashName(defIndex, paintIndex, paintWear, itemStickerKitId, itemKeychainId, graffitiTintId) ?? string.Empty;
         var itemName = BuildDisplayName(baseName, skinName);
-        var resolvedStickers = CanHaveStickers(defIndex, paintIndex) ? ResolveStickers(stickerSlots) : [];
-        var resolvedKeychain = ResolveKeychain(keychain);
+        var resolvedStickers = stickerSlots is not null && CanHaveStickers(defIndex, paintIndex) ? ResolveStickers(stickerSlots) : [];
+        var resolvedKeychain = keychain is not null ? ResolveKeychain(keychain) : null;
         var isNonMarketable = cannotTrade || IsItemNonMarketable(defIndex, paintIndex, effectiveQuality, isCasket);
 
         return new InventoryItem
@@ -633,9 +790,9 @@ public sealed class CS2GCService : IGCService
             Keychain = resolvedKeychain,
             IsCasket = isCasket,
             CasketItemCount = casketItemCount,
-            IconUrl = _itemDefs?.GetItemIconPath(defIndex, paintIndex, itemStickerKitId, keychain.KeychainId, graffitiTintId) ?? string.Empty,
+            IconUrl = _itemDefs?.GetItemIconPath(defIndex, paintIndex, itemStickerKitId, itemKeychainId, graffitiTintId) ?? string.Empty,
             Name = itemName,
-            GroupKey = BuildGroupKey(defIndex, paintIndex, paintWear, isCasket, stickerKitId, keychain.KeychainId, effectiveQuality, graffitiTintId),
+            GroupKey = BuildGroupKey(defIndex, paintIndex, paintWear, isCasket, stickerKitId, itemKeychainId, effectiveQuality, graffitiTintId),
             MarketHashName = string.IsNullOrWhiteSpace(marketHashName) ? BuildDisplayName(baseName, skinName) : marketHashName,
             Tradable = false,
             Marketable = false,
@@ -672,7 +829,7 @@ public sealed class CS2GCService : IGCService
         return item.InventoryPosition;
     }
 
-    private async Task EnrichFromWebApiAsync(List<InventoryItem> items)
+    private async Task EnrichFromWebApiAsync(List<InventoryItem> items, CancellationToken ct)
     {
         var steamId64 = _connection.SteamId?.ConvertToUInt64();
         if (steamId64 is null)
@@ -680,7 +837,7 @@ public sealed class CS2GCService : IGCService
 
         try
         {
-            var (byAssetId, byMarketHashName, byBaseName) = await FetchWebApiInventoryDataAsync(steamId64.Value);
+            var (byAssetId, byMarketHashName, byBaseName) = await FetchWebApiInventoryDataAsync(steamId64.Value, ct).ConfigureAwait(false);
             _webApiByMarketHashName = byMarketHashName;
             _webApiByBaseName = byBaseName;
 
@@ -731,19 +888,15 @@ public sealed class CS2GCService : IGCService
                 enrichedFlags++;
             }
 
+            ShareIconsByDefIndex(items);
+
             _logger.LogInformation(
                 "Enriched {Icons} icons and {Flags}/{Total} tradable/marketable flags from Steam web API ({Unmatched} unmatched)",
                 enrichedIcons, enrichedFlags, items.Count, unmatchedCount);
-
-            var unmatched = items.Where(i => string.IsNullOrEmpty(i.IconUrl)).ToList();
-            if (unmatched.Count > 0)
-            {
-                _logger.LogDebug("Items with no icon after web API enrichment: {Items}",
-                    string.Join(", ", unmatched.Select(i => $"{i.Name} (MHN={i.MarketHashName})")));
-                await FetchMissingIconsFromMarketAsync(unmatched);
-            }
-
-            ShareIconsByDefIndex(items);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -751,7 +904,7 @@ public sealed class CS2GCService : IGCService
         }
     }
 
-    private async Task EnrichItemsFromCachedWebApiAsync(List<InventoryItem> items, HashSet<ulong>? nonTradableIds = null)
+    private void EnrichItemsFromCachedWebApi(List<InventoryItem> items, HashSet<ulong>? nonTradableIds = null)
     {
         var enriched = 0;
         var defaulted = 0;
@@ -792,12 +945,10 @@ public sealed class CS2GCService : IGCService
             }
         }
 
+        ShareIconsByDefIndex(items);
+
         if (enriched > 0 || defaulted > 0)
             _logger.LogInformation("Enriched {Enriched} casket items from cached web API data, {Defaulted} defaulted to price-fetchable by market hash", enriched, defaulted);
-
-        var unmatched = items.Where(i => string.IsNullOrEmpty(i.IconUrl)).ToList();
-        if (unmatched.Count > 0)
-            await FetchMissingIconsFromMarketAsync(unmatched);
     }
 
     private (WebApiItemData Data, bool IsExactMatch)? ResolveWebApiData(InventoryItem item, Dictionary<ulong, WebApiItemData>? byAssetId = null)
@@ -848,12 +999,14 @@ public sealed class CS2GCService : IGCService
         return value;
     }
 
-    private async Task<(Dictionary<ulong, WebApiItemData> ByAssetId, Dictionary<string, WebApiItemData> ByMarketHashName, Dictionary<string, WebApiItemData> ByBaseName)> FetchWebApiInventoryDataAsync(ulong steamId64)
+    private async Task<(Dictionary<ulong, WebApiItemData> ByAssetId, Dictionary<string, WebApiItemData> ByMarketHashName, Dictionary<string, WebApiItemData> ByBaseName)> FetchWebApiInventoryDataAsync(ulong steamId64, CancellationToken ct)
     {
         var byAssetId = new Dictionary<ulong, WebApiItemData>();
         var byMarketHashName = new Dictionary<string, WebApiItemData>(StringComparer.OrdinalIgnoreCase);
         var byBaseName = new Dictionary<string, WebApiItemData>(StringComparer.OrdinalIgnoreCase);
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+
+        await _webSession.EnsureAuthenticatedAsync(ct).ConfigureAwait(false);
+        var http = _webSession.Client;
 
         string? lastAssetId = null;
         var pageCount = 0;
@@ -865,7 +1018,7 @@ public sealed class CS2GCService : IGCService
             if (lastAssetId is not null)
                 url += $"&start_assetid={lastAssetId}";
 
-            var json = await http.GetStringAsync(url);
+            var json = await http.GetStringAsync(url, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
@@ -1055,39 +1208,6 @@ public sealed class CS2GCService : IGCService
         return false;
     }
 
-    private async Task FetchMissingIconsFromMarketAsync(List<InventoryItem> items)
-    {
-        var mhns = items
-            .Where(i => !string.IsNullOrWhiteSpace(i.MarketHashName))
-            .Select(i => i.MarketHashName!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (mhns.Count == 0)
-            return;
-
-        await FetchIconsFromMarketAsync(mhns);
-
-        foreach (var item in items)
-        {
-            if (!string.IsNullOrEmpty(item.IconUrl)
-                || string.IsNullOrWhiteSpace(item.MarketHashName))
-                continue;
-
-            var resolved = _itemDefs?.ResolveIconHash(item.MarketHashName)
-                        ?? (!string.IsNullOrEmpty(item.BaseName) && item.BaseName != item.MarketHashName
-                            ? _itemDefs?.ResolveIconHash(item.BaseName)
-                            : null);
-            if (!string.IsNullOrEmpty(resolved))
-                item.IconUrl = resolved;
-        }
-
-        var stillMissing = items.Where(i => string.IsNullOrEmpty(i.IconUrl)).ToList();
-        if (stillMissing.Count > 0)
-            _logger.LogWarning("Items still without icon after market fallback: {Items}",
-                string.Join(", ", stillMissing.Select(i => $"{i.Name} (MHN={i.MarketHashName})")));
-    }
-
     private static void ShareIconsByDefIndex(List<InventoryItem> items)
     {
         var iconByDefIndex = new Dictionary<uint, string>();
@@ -1128,12 +1248,16 @@ public sealed class CS2GCService : IGCService
 
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            await _webSession.EnsureAuthenticatedAsync(ct).ConfigureAwait(false);
             var url = $"https://steamcommunity.com/inventory/{steamId64}/{CS2GameDefinition.CS2AppId}/2?l=english&count=1";
-            var json = await http.GetStringAsync(url, ct);
+            var json = await _webSession.Client.GetStringAsync(url, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("total_inventory_count", out var count))
                 return count.GetInt32();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -1148,6 +1272,9 @@ public sealed class CS2GCService : IGCService
         if (_itemDefs is null || marketHashNames.Count == 0)
             return;
 
+        if (_rateLimiter?.IsCircuitOpen == true)
+            return;
+
         var pending = marketHashNames
             .Where(mhn => !string.IsNullOrWhiteSpace(mhn) && _itemDefs.ResolveIconHash(mhn) is null)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -1156,37 +1283,50 @@ public sealed class CS2GCService : IGCService
         if (pending.Count == 0)
             return;
 
-        _logger.LogInformation("Fetching icons from Steam Market for {Count} items", pending.Count);
+        _logger.LogInformation("Fetching icons from Steam Market for {Count} items (throttled)", pending.Count);
 
         await _webSession.EnsureAuthenticatedAsync(ct).ConfigureAwait(false);
 
-        await Parallel.ForEachAsync(
-            pending,
-            new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
-            async (mhn, token) =>
+        for (var i = 0; i < pending.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_rateLimiter?.IsCircuitOpen == true)
+                break;
+
+            var mhn = pending[i];
+            if (_itemDefs.ResolveIconHash(mhn) is not null)
+                continue;
+
+            try
             {
-                try
+                if (_rateLimiter is not null)
+                    await _rateLimiter.WaitAsync(ct).ConfigureAwait(false);
+                else if (i > 0)
+                    await Task.Delay(TimeSpan.FromMilliseconds(1500), ct).ConfigureAwait(false);
+
+                var (iconUrl, throttled) = await FetchMarketIconAsync(mhn, ct).ConfigureAwait(false);
+                if (throttled)
+                    break;
+
+                if (!string.IsNullOrEmpty(iconUrl))
                 {
-                    var iconUrl = await FetchMarketIconAsync(mhn, token).ConfigureAwait(false);
-                    if (!string.IsNullOrEmpty(iconUrl))
-                    {
-                        _itemDefs.PopulateIconCache(
-                            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [mhn] = iconUrl });
-                        _logger.LogDebug("Resolved icon from market for '{MHN}'", mhn);
-                    }
+                    _itemDefs.PopulateIconCache(
+                        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [mhn] = iconUrl });
+                    _logger.LogDebug("Resolved icon from market for '{MHN}'", mhn);
                 }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogDebug(ex, "Failed to fetch market icon for '{MHN}'", mhn);
-                }
-            }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to fetch market icon for '{MHN}'", mhn);
+            }
+        }
     }
 
-    private async Task<string?> FetchMarketIconAsync(string mhn, CancellationToken ct)
+    private async Task<(string? IconUrl, bool Throttled)> FetchMarketIconAsync(string mhn, CancellationToken ct)
     {
         var encoded = Uri.EscapeDataString(mhn);
         var listingUrl = $"https://steamcommunity.com/market/listings/{CS2GameDefinition.CS2AppId}/{encoded}";
@@ -1200,21 +1340,23 @@ public sealed class CS2GCService : IGCService
         using var response = await _webSession.Client.SendAsync(request, ct).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
         {
-            await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
-            return null;
+            TimeSpan? retryAfter = response.Headers.RetryAfter?.Delta
+                ?? (response.Headers.RetryAfter?.Date is { } dt ? dt - DateTimeOffset.UtcNow : null);
+            _rateLimiter?.ReportThrottled(retryAfter);
+            return (null, true);
         }
         if (!response.IsSuccessStatusCode)
-            return null;
+            return (null, false);
 
         var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(json))
-            return null;
+            return (null, false);
 
         // Steam returns HTML when auth cookies are invalid, there are no listings,
         // or the request hits an age/login gate.
         var trimmed = json.AsSpan().TrimStart();
         if (trimmed.Length > 0 && trimmed[0] == '<')
-            return null;
+            return (null, false);
 
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -1222,10 +1364,12 @@ public sealed class CS2GCService : IGCService
             || !root.TryGetProperty("success", out var success)
             || !(success.ValueKind == JsonValueKind.True
                  || (success.ValueKind == JsonValueKind.Number && success.TryGetInt32(out var s) && s == 1)))
-            return null;
+            return (null, false);
+
+        _rateLimiter?.ReportSuccess();
 
         if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Object)
-            return null;
+            return (null, false);
 
         if (assets.TryGetProperty(CS2GameDefinition.CS2AppId.ToString(), out var app)
             && app.TryGetProperty("2", out var context)
@@ -1240,11 +1384,11 @@ public sealed class CS2GCService : IGCService
                     ? sm.GetString()
                     : null;
                 if (!string.IsNullOrEmpty(icon))
-                    return icon;
+                    return (icon, false);
             }
         }
 
-        return null;
+        return (null, false);
     }
 
     private static ItemExterior GetExterior(float wear) => wear switch
@@ -1296,8 +1440,12 @@ public sealed class CS2GCService : IGCService
     {
         var stickers = new List<InventorySticker>();
 
-        foreach (var slot in stickerSlots.Where(s => s.StickerId > 0).OrderBy(s => s.Slot))
+        for (var i = 0; i < stickerSlots.Length; i++)
         {
+            var slot = stickerSlots[i];
+            if (slot is null || slot.StickerId <= 0)
+                continue;
+
             var name = _itemDefs?.GetStickerKitName(slot.StickerId) ?? $"Sticker #{slot.StickerId}";
             stickers.Add(new InventorySticker
             {
@@ -1337,53 +1485,51 @@ public sealed class CS2GCService : IGCService
         };
     }
 
-    private static StickerBuilder[] CreateStickerSlots()
+    private static bool TryMapStickerAttribute(CSOEconItemAttribute attr, ref StickerBuilder[]? stickerSlots)
     {
-        return
-        [
-            new StickerBuilder(0),
-            new StickerBuilder(1),
-            new StickerBuilder(2),
-            new StickerBuilder(3)
-        ];
-    }
+        var defIndex = attr.DefIndex;
 
-    private static bool TryMapStickerAttribute(CSOEconItemAttribute attr, StickerBuilder[] stickerSlots)
-    {
-        for (var slot = 0; slot < stickerSlots.Length; slot++)
+        // Fast-path range check so non-sticker attributes never loop or allocate.
+        if (defIndex is >= 113 and <= 128)
         {
-            var idBase = 113 + (slot * 4);
-            var offsetBase = 278 + (slot * 2);
-            var schemaId = 290 + slot;
-            var target = stickerSlots[slot];
-
-            switch (attr.DefIndex)
+            var offset = (int)(defIndex - 113);
+            var slot = offset / 4;
+            var field = offset % 4;
+            var target = GetOrCreateStickerSlot(ref stickerSlots, slot);
+            switch (field)
             {
-                case uint defIndex when defIndex == idBase:
-                    target.StickerId = ReadAttributeInt32(attr);
-                    return true;
-                case uint defIndex when defIndex == idBase + 1:
-                    target.Wear = ReadAttributeFloat(attr);
-                    return true;
-                case uint defIndex when defIndex == idBase + 2:
-                    target.Scale = ReadAttributeFloat(attr);
-                    return true;
-                case uint defIndex when defIndex == idBase + 3:
-                    target.Rotation = ReadAttributeFloat(attr);
-                    return true;
-                case uint defIndex when defIndex == offsetBase:
-                    target.OffsetX = ReadAttributeFloat(attr);
-                    return true;
-                case uint defIndex when defIndex == offsetBase + 1:
-                    target.OffsetY = ReadAttributeFloat(attr);
-                    return true;
-                case uint defIndex when defIndex == schemaId:
-                    target.Schema = ReadAttributeInt32(attr);
-                    return true;
+                case 0: target.StickerId = ReadAttributeInt32(attr); return true;
+                case 1: target.Wear = ReadAttributeFloat(attr); return true;
+                case 2: target.Scale = ReadAttributeFloat(attr); return true;
+                case 3: target.Rotation = ReadAttributeFloat(attr); return true;
             }
+        }
+        else if (defIndex is >= 278 and <= 285)
+        {
+            var offset = (int)(defIndex - 278);
+            var slot = offset / 2;
+            var target = GetOrCreateStickerSlot(ref stickerSlots, slot);
+            if ((offset & 1) == 0)
+                target.OffsetX = ReadAttributeFloat(attr);
+            else
+                target.OffsetY = ReadAttributeFloat(attr);
+            return true;
+        }
+        else if (defIndex is >= 290 and <= 293)
+        {
+            var slot = (int)(defIndex - 290);
+            var target = GetOrCreateStickerSlot(ref stickerSlots, slot);
+            target.Schema = ReadAttributeInt32(attr);
+            return true;
         }
 
         return false;
+    }
+
+    private static StickerBuilder GetOrCreateStickerSlot(ref StickerBuilder[]? stickerSlots, int slot)
+    {
+        stickerSlots ??= new StickerBuilder[4];
+        return stickerSlots[slot] ??= new StickerBuilder(slot);
     }
 
     private static float ReadAttributeFloat(CSOEconItemAttribute attr)
@@ -1419,35 +1565,6 @@ public sealed class CS2GCService : IGCService
                 high = (uint)ReadAttributeInt32(attr);
         }
         return ((ulong)high << 32) | low;
-    }
-
-    private static CMsgCasketContents ParseCasketContents(byte[] payload)
-    {
-        var result = new CMsgCasketContents();
-        var span = payload.AsSpan();
-        var offset = 0;
-
-        while (offset < span.Length)
-        {
-            var tag = ReadVarint(span, ref offset);
-            var field = (int)(tag >> 3);
-            var wireType = (int)(tag & 0x7);
-
-            switch (field)
-            {
-                case 1 when wireType == 0:
-                    result.CasketId = ReadVarint(span, ref offset);
-                    break;
-                case 2 when wireType == 2:
-                    result.Items.Add(ParseEconItem(ReadLengthDelimited(span, ref offset).ToArray()));
-                    break;
-                default:
-                    SkipField(span, ref offset, wireType);
-                    break;
-            }
-        }
-
-        return result;
     }
 
     private static CSOEconItem ParseEconItem(byte[] payload)
@@ -1716,5 +1833,11 @@ public sealed class CS2GCService : IGCService
             _itemDefs.PopulateIconCache(iconCache);
             _logger.LogDebug("Extracted {Count} sticker/charm icon URLs from web API descriptions", iconCache.Count);
         }
+    }
+
+    public void Dispose()
+    {
+        _ = DisconnectAsync();
+        _casketLock.Dispose();
     }
 }

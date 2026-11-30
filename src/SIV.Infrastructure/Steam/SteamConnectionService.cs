@@ -9,8 +9,10 @@ public sealed class SteamConnectionService : IDisposable
     private readonly SteamUser _steamUser;
     private readonly SteamFriends _steamFriends;
     private readonly SteamGameCoordinator _gameCoordinator;
+    private readonly object _lifecycleLock = new();
     private CancellationTokenSource? _callbackCts;
     private Task? _callbackTask;
+    private bool _disposed;
 
     public SteamClient Client => _client;
     public SteamUser User => _steamUser;
@@ -29,6 +31,7 @@ public sealed class SteamConnectionService : IDisposable
     public event Action<SteamUser.LoggedOnCallback>? LoggedOn;
     public event Action? LoggedOff;
     public event Action<SteamUser.PlayingSessionStateCallback>? PlayingSessionStateChanged;
+    public event Action? PersonaStateUpdated;
 
     public SteamConnectionService()
     {
@@ -48,14 +51,46 @@ public sealed class SteamConnectionService : IDisposable
 
     public void Start()
     {
-        _client.Connect();
-        _callbackCts = new CancellationTokenSource();
-        _callbackTask = Task.Run(() => RunCallbacks(_callbackCts.Token));
+        lock (_lifecycleLock)
+        {
+            if (_disposed)
+                return;
+
+            // Idempotent: do not spawn duplicate callback loops if already running.
+            if (_callbackCts is { IsCancellationRequested: false } && _callbackTask is { IsCompleted: false })
+            {
+                if (!IsConnected)
+                    _client.Connect();
+                return;
+            }
+
+            _callbackCts?.Dispose();
+            _callbackCts = new CancellationTokenSource();
+            var token = _callbackCts.Token;
+            _client.Connect();
+            _callbackTask = Task.Run(() => RunCallbacks(token));
+        }
     }
 
     public void Stop()
     {
-        _callbackCts?.Cancel();
+        CancellationTokenSource? ctsToDispose;
+        lock (_lifecycleLock)
+        {
+            ctsToDispose = _callbackCts;
+            _callbackCts = null;
+            _callbackTask = null;
+        }
+
+        try
+        {
+            ctsToDispose?.Cancel();
+        }
+        finally
+        {
+            ctsToDispose?.Dispose();
+        }
+
         _client.Disconnect();
 
         if (IsConnected || IsLoggedIn)
@@ -74,7 +109,18 @@ public sealed class SteamConnectionService : IDisposable
     {
         while (!ct.IsCancellationRequested)
         {
-            _callbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(100));
+            try
+            {
+                _callbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(100));
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                // Keep callback pump alive on unexpected handler exceptions.
+            }
         }
     }
 
@@ -128,14 +174,34 @@ public sealed class SteamConnectionService : IDisposable
         {
             PersonaName = cb.Name;
             AvatarHash = cb.AvatarHash;
+            PersonaStateUpdated?.Invoke();
         }
     }
 
     public void Dispose()
     {
-        _callbackCts?.Cancel();
-        _callbackTask?.Wait(TimeSpan.FromSeconds(2));
-        _callbackCts?.Dispose();
+        CancellationTokenSource? cts;
+        Task? task;
+        lock (_lifecycleLock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            cts = _callbackCts;
+            task = _callbackTask;
+            _callbackCts = null;
+            _callbackTask = null;
+        }
+
+        cts?.Cancel();
+        try
+        {
+            task?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+        }
+        cts?.Dispose();
         _client.Disconnect();
     }
 }

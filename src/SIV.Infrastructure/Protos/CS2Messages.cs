@@ -198,20 +198,6 @@ public class CSOEconItemEquipped
 }
 
 [ProtoContract]
-public class CMsgCasketContents : IExtensible
-{
-    [ProtoMember(1)]
-    public ulong CasketId { get; set; }
-
-    [ProtoMember(2)]
-    public List<CSOEconItem> Items { get; set; } = [];
-
-    private IExtension? _extensionObject;
-    IExtension IExtensible.GetExtensionObject(bool createIfMissing)
-        => Extensible.GetExtensionObject(ref _extensionObject, createIfMissing);
-}
-
-[ProtoContract]
 public class CMsgCasketItem : IExtensible
 {
     [ProtoMember(1)]

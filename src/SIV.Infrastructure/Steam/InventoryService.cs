@@ -3,10 +3,10 @@ using SIV.Domain.Entities;
 
 namespace SIV.Infrastructure.Steam;
 
-public sealed class InventoryService : IInventoryService
+public sealed class InventoryService : IInventoryService, IDisposable
 {
     private readonly IGCServiceFactory _gcFactory;
-    private readonly Dictionary<uint, IGCService> _activeServices = new();
+    private readonly SemaphoreSlim _connectLock = new(1, 1);
 
     public InventoryService(IGCServiceFactory gcFactory)
     {
@@ -15,28 +15,41 @@ public sealed class InventoryService : IInventoryService
 
     public async Task<IReadOnlyList<InventoryItem>> GetInventoryAsync(uint appId, CancellationToken ct = default)
     {
-        var gc = await GetOrConnectAsync(appId, ct);
-        return await gc.RequestInventoryAsync(ct);
+        var gc = await GetOrConnectAsync(appId, ct).ConfigureAwait(false);
+        return await gc.RequestInventoryAsync(ct).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<InventoryItem>> GetCasketContentsAsync(uint appId, ulong casketId, CancellationToken ct = default)
     {
-        var gc = await GetOrConnectAsync(appId, ct);
-        return await gc.RequestCasketContentsAsync(casketId, ct: ct);
+        var gc = await GetOrConnectAsync(appId, ct).ConfigureAwait(false);
+        return await gc.RequestCasketContentsAsync(casketId, ct: ct).ConfigureAwait(false);
     }
 
     private async Task<IGCService> GetOrConnectAsync(uint appId, CancellationToken ct)
     {
-        if (_activeServices.TryGetValue(appId, out var existing) && existing.IsConnected)
-            return existing;
-
         var game = _gcFactory.SupportedGames.First(g => g.AppId == appId);
         var gc = _gcFactory.Create(game);
 
-        if (!gc.IsConnected)
-            await gc.ConnectAsync(ct);
+        if (gc.IsConnected)
+            return gc;
 
-        _activeServices[appId] = gc;
-        return gc;
+        await _connectLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            gc = _gcFactory.Create(game);
+            if (!gc.IsConnected)
+                await gc.ConnectAsync(ct).ConfigureAwait(false);
+
+            return gc;
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    public void Dispose()
+    {
+        _connectLock.Dispose();
     }
 }

@@ -1,17 +1,20 @@
 using Microsoft.Extensions.Logging;
 using SIV.Application.Interfaces;
 using SIV.Domain.Games;
+using SteamKit2;
 
 namespace SIV.Infrastructure.Steam.GC;
 
-public sealed class GCServiceFactory : IGCServiceFactory
+public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
 {
     private readonly SteamConnectionService _connection;
     private readonly SteamWebSession _webSession;
     private readonly ILoggerFactory _loggerFactory;
     private readonly IEnumerable<IItemDefinitionProvider> _itemDefs;
+    private readonly ISteamMarketRateLimiter? _rateLimiter;
     private readonly List<IGameDefinition> _games;
     private readonly Dictionary<uint, IGCService> _cache = new();
+    private readonly object _cacheLock = new();
 
     public IReadOnlyList<IGameDefinition> SupportedGames => _games;
 
@@ -20,43 +23,71 @@ public sealed class GCServiceFactory : IGCServiceFactory
         SteamWebSession webSession,
         IEnumerable<IGameDefinition> games,
         ILoggerFactory loggerFactory,
-        IEnumerable<IItemDefinitionProvider> itemDefs)
+        IEnumerable<IItemDefinitionProvider> itemDefs,
+        ISteamMarketRateLimiter? rateLimiter = null)
     {
         _connection = connection;
         _webSession = webSession;
         _loggerFactory = loggerFactory;
         _itemDefs = itemDefs;
+        _rateLimiter = rateLimiter;
         _games = games.ToList();
 
-        _connection.Disconnected += _ => ResetAll();
+        _connection.Disconnected += OnDisconnected;
     }
+
+    private void OnDisconnected(EResult _) => ResetAll();
 
     private void ResetAll()
     {
-        foreach (var gc in _cache.Values)
+        List<IGCService> toDisconnect;
+        lock (_cacheLock)
         {
-            try { gc.DisconnectAsync(); } catch { }
+            if (_cache.Count == 0)
+                return;
+
+            toDisconnect = _cache.Values.ToList();
+            _cache.Clear();
         }
-        _cache.Clear();
+
+        foreach (var gc in toDisconnect)
+        {
+            try
+            {
+                _ = gc.DisconnectAsync();
+            }
+            catch
+            {
+            }
+        }
     }
 
     public IGCService Create(IGameDefinition game)
     {
-        if (_cache.TryGetValue(game.AppId, out var existing))
-            return existing;
-
-        var itemDef = _itemDefs.FirstOrDefault(d => d.AppId == game.AppId);
-
-        IGCService service = game.AppId switch
+        lock (_cacheLock)
         {
-            CS2GameDefinition.CS2AppId => new CS2GCService(_connection, _webSession, _loggerFactory.CreateLogger<CS2GCService>(), itemDef),
-            _ => throw new NotSupportedException($"Game {game.AppId} is not supported")
-        };
+            if (_cache.TryGetValue(game.AppId, out var existing))
+                return existing;
 
-        _cache[game.AppId] = service;
-        return service;
+            var itemDef = _itemDefs.FirstOrDefault(d => d.AppId == game.AppId);
+
+            IGCService service = game.AppId switch
+            {
+                CS2GameDefinition.CS2AppId => new CS2GCService(_connection, _webSession, _loggerFactory.CreateLogger<CS2GCService>(), itemDef, _rateLimiter),
+                _ => throw new NotSupportedException($"Game {game.AppId} is not supported")
+            };
+
+            _cache[game.AppId] = service;
+            return service;
+        }
     }
 
     public IItemDefinitionProvider? GetItemDefinitionProvider(uint appId)
         => _itemDefs.FirstOrDefault(d => d.AppId == appId);
+
+    public void Dispose()
+    {
+        _connection.Disconnected -= OnDisconnected;
+        ResetAll();
+    }
 }

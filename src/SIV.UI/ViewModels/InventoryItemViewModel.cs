@@ -203,6 +203,14 @@ public partial class InventoryItemViewModel : ObservableObject
         QualityColor = item.QualityColor;
         ExteriorColor = GetExteriorColor(item.Exterior);
         Origin = item.Origin;
+
+        TechnicalSummary = BuildTechnicalSummary();
+        StickersSummary = item.Stickers.Count == 0
+            ? string.Empty
+            : "Stickers: " + string.Join(", ", item.Stickers.Select(FormatSticker));
+        KeychainSummary = item.Keychain is null
+            ? string.Empty
+            : "Keychain: " + FormatKeychain(item.Keychain);
     }
 
     public bool HasSkin => PaintIndex > 0;
@@ -252,32 +260,27 @@ public partial class InventoryItemViewModel : ObservableObject
         ? PaintSeed.ToString(CultureInfo.InvariantCulture)
         : string.Empty;
 
-    public string TechnicalSummary
-    {
-        get
-        {
-            var parts = new List<string>(3);
-            if (HasSkin)
-                parts.Add($"Skin: {SkinDisplayName}");
-            if (HasFloat)
-                parts.Add($"Float: {FloatDisplayName}");
-            if (PaintSeed > 0)
-                parts.Add($"Pattern: {PatternDisplayName}");
-            return parts.Count > 0 ? string.Join("   ", parts) : string.Empty;
-        }
-    }
+    public string TechnicalSummary { get; }
 
     public bool HasStickers => Source.Stickers.Count > 0;
 
-    public string StickersSummary => Source.Stickers.Count == 0
-        ? string.Empty
-        : "Stickers: " + string.Join(", ", Source.Stickers.Select(FormatSticker));
+    public string StickersSummary { get; }
 
     public bool HasKeychain => Source.Keychain is not null;
 
-    public string KeychainSummary => Source.Keychain is null
-        ? string.Empty
-        : "Keychain: " + FormatKeychain(Source.Keychain);
+    public string KeychainSummary { get; }
+
+    private string BuildTechnicalSummary()
+    {
+        var parts = new List<string>(3);
+        if (HasSkin)
+            parts.Add($"Skin: {SkinDisplayName}");
+        if (HasFloat)
+            parts.Add($"Float: {FloatDisplayName}");
+        if (PaintSeed > 0)
+            parts.Add($"Pattern: {PatternDisplayName}");
+        return parts.Count > 0 ? string.Join("   ", parts) : string.Empty;
+    }
 
     [ObservableProperty]
     private IReadOnlyList<StickerCardInfo> _stickerCards = [];

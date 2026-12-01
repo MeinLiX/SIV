@@ -25,6 +25,7 @@ public sealed partial class SettingsPage : Page
             ViewModel.PropertyChanged += ViewModel_PropertyChanged;
             ViewModel.OnSaved = ShowPostSaveDialog;
             Bindings.Update();
+            UpdateUpdateInfoBarSeverity();
         }
     }
 
@@ -33,6 +34,7 @@ public sealed partial class SettingsPage : Page
         base.OnNavigatedFrom(e);
         if (ViewModel is not null)
         {
+            App.ApplyTheme(ViewModel.SavedTheme);
             ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
             ViewModel.OnSaved = null;
         }
@@ -46,9 +48,22 @@ public sealed partial class SettingsPage : Page
         }
         else if (e.PropertyName == nameof(SettingsViewModel.UpdateInfoSeverity))
         {
-            UpdateInfoBar.Severity = ViewModel.UpdateInfoSeverity == 1
-                ? InfoBarSeverity.Success
-                : InfoBarSeverity.Informational;
+            UpdateUpdateInfoBarSeverity();
+        }
+    }
+
+    private void UpdateUpdateInfoBarSeverity()
+    {
+        UpdateInfoBar.Severity = ViewModel.UpdateInfoSeverity == 1
+            ? InfoBarSeverity.Success
+            : InfoBarSeverity.Informational;
+    }
+
+    private void NumberBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (double.IsNaN(args.NewValue))
+        {
+            sender.Value = double.IsNaN(args.OldValue) ? sender.Minimum : args.OldValue;
         }
     }
 

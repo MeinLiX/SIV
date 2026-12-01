@@ -10,6 +10,7 @@ namespace SIV.App;
 public sealed partial class MainWindow : Window
 {
     private MainViewModel? _viewModel;
+    private string? _lastAvatarUrl;
 
     public MainWindow()
     {
@@ -70,7 +71,7 @@ public sealed partial class MainWindow : Window
             LoginViewModel => typeof(LoginPage),
             GameSelectorViewModel => typeof(GameSelectorPage),
             InventoryViewModel => typeof(InventoryPage),
-            CasketDetailViewModel => typeof(CasketDetailPage),
+            CasketDetailViewModel => typeof(CasketContentPage),
             InventoryGroupDetailViewModel => typeof(InventoryGroupDetailPage),
             PreviewViewModel => typeof(PreviewPage),
             SettingsViewModel => typeof(SettingsPage),
@@ -78,7 +79,10 @@ public sealed partial class MainWindow : Window
         };
 
         if (pageType is not null)
+        {
             ContentFrame.Navigate(pageType, vm);
+            ContentFrame.BackStack.Clear();
+        }
     }
 
     public void UpdateToolbar()
@@ -102,21 +106,31 @@ public sealed partial class MainWindow : Window
             {
                 PlayerNameText.Text = _viewModel.PlayerName;
 
-                if (!string.IsNullOrEmpty(_viewModel.PlayerAvatarUrl))
+                var avatarUrl = _viewModel.PlayerAvatarUrl;
+                if (!string.Equals(_lastAvatarUrl, avatarUrl, StringComparison.Ordinal))
                 {
-                    try
+                    _lastAvatarUrl = avatarUrl;
+                    if (!string.IsNullOrEmpty(avatarUrl))
                     {
-                        AvatarImage.Source = new BitmapImage(new System.Uri(_viewModel.PlayerAvatarUrl));
+                        try
+                        {
+                            AvatarImage.Source = new BitmapImage(new System.Uri(avatarUrl));
+                        }
+                        catch
+                        {
+                            AvatarImage.Source = null;
+                        }
                     }
-                    catch
+                    else
                     {
                         AvatarImage.Source = null;
                     }
                 }
-                else
-                {
-                    AvatarImage.Source = null;
-                }
+            }
+            else if (_lastAvatarUrl is not null)
+            {
+                _lastAvatarUrl = null;
+                AvatarImage.Source = null;
             }
         });
     }

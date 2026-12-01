@@ -7,6 +7,7 @@
     <Page.Resources>
         <converters:BoolToVisibilityConverter x:Key="BoolToVis" />
         <converters:NullToVisibilityConverter x:Key="NullToVis" />
+        <converters:StringToImageSourceConverter x:Key="StringToImageSource" />
     </Page.Resources>
 
     <Grid VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="500" Padding="40">
@@ -37,7 +38,7 @@
                                     <Border Width="48" Height="48" CornerRadius="24"
                                             Background="{ThemeResource ControlFillColorDefaultBrush}">
                                         <PersonPicture Width="48" Height="48"
-                                                       ProfilePicture="{Binding AvatarUrl}"
+                                                       ProfilePicture="{Binding AvatarUrl, Converter={StaticResource StringToImageSource}}"
                                                        DisplayName="{Binding DisplayName}" />
                                     </Border>
                                     <StackPanel VerticalAlignment="Center" Spacing="2">

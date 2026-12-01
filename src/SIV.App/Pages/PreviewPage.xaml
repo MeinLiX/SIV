@@ -136,12 +136,21 @@
                     <!-- Info panel (pinned to bottom) -->
                     <StackPanel Grid.Row="1" Spacing="12" MaxWidth="500" HorizontalAlignment="Left">
 
-                        <!-- Item Name -->
-                        <TextBlock Text="{x:Bind ViewModel.PreviewName, Mode=OneWay}"
-                                   FontWeight="Bold" FontSize="20"
-                                   TextWrapping="WrapWholeWords" MaxLines="3" />
+                        <!-- Item Name & Exterior -->
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="{x:Bind ViewModel.PreviewName, Mode=OneWay}"
+                                       FontWeight="Bold" FontSize="20"
+                                       TextWrapping="WrapWholeWords" MaxLines="3" />
+                            <Border CornerRadius="6" Padding="8,3" HorizontalAlignment="Left"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                    Visibility="{x:Bind ViewModel.HasExteriorText, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                                <TextBlock Text="{x:Bind ViewModel.ExteriorText, Mode=OneWay}"
+                                           Foreground="{x:Bind ViewModel.ExteriorColor, Mode=OneWay, Converter={StaticResource HexToBrush}}"
+                                           FontSize="12" FontWeight="SemiBold" />
+                            </Border>
+                        </StackPanel>
 
-                        <!-- Wear slider (disabled, visual only) -->
+                        <!-- Wear slider -->
                         <StackPanel Spacing="4"
                                     Visibility="{x:Bind ViewModel.SelectedPaintKit, Mode=OneWay, Converter={StaticResource NullToVis}}">
                             <TextBlock Text="Wear (Float)" Opacity="0.68" />
@@ -169,7 +178,6 @@
                                 <Slider Grid.Column="0"
                                         Minimum="0" Maximum="1"
                                         StepFrequency="0.01"
-                                        IsEnabled="False"
                                         Value="{x:Bind ViewModel.Wear, Mode=TwoWay}" />
                                 <TextBlock Grid.Column="1"
                                            Text="{x:Bind ViewModel.WearText, Mode=OneWay}"

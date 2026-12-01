@@ -33,6 +33,9 @@ public partial class GameSelectorViewModel : ViewModelBase
         {
             Games.Add(new GameViewModel(def));
         }
+
+        if (Games.Count == 1)
+            SelectedGame = Games[0];
     }
 
     private async Task LoadItemCountsAsync()
@@ -60,8 +63,7 @@ public partial class GameSelectorViewModel : ViewModelBase
 
     partial void OnSelectedGameChanged(GameViewModel? value)
     {
-        if (value is not null)
-            SelectGameCommand.NotifyCanExecuteChanged();
+        SelectGameCommand.NotifyCanExecuteChanged();
     }
 
     [RelayCommand(CanExecute = nameof(CanSelectGame))]

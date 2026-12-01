@@ -31,10 +31,17 @@ public partial class AccountPickerViewModel : ViewModelBase
 
     private async Task LoadAccountsAsync()
     {
-        var accounts = await _auth.GetSavedAccountsAsync();
-        Accounts.Clear();
-        foreach (var account in accounts)
-            Accounts.Add(account);
+        try
+        {
+            var accounts = await _auth.GetSavedAccountsAsync();
+            Accounts.Clear();
+            foreach (var account in accounts)
+                Accounts.Add(account);
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+        }
     }
 
     [RelayCommand]
@@ -67,8 +74,6 @@ public partial class AccountPickerViewModel : ViewModelBase
         {
             ErrorMessage = ex.Message;
             StatusText = null;
-            // Treat any connection error as potential expired session
-            _onAccountExpired(account.AccountName);
         }
         finally
         {

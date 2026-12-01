@@ -41,6 +41,7 @@ public sealed partial class InventoryPage : Page
         {
             ViewModel = vm;
             ViewModel.ShowCasketDialog = OpenCasketWindow;
+            ViewModel.RefreshSettingsBindings();
             Bindings.Update();
             ViewModel.EnsureInitialLoadStarted();
         }
@@ -291,14 +292,14 @@ public sealed partial class InventoryPage : Page
         var maxPreviewY = Math.Max(minPreviewY, workArea.Y + workArea.Height - groupHeight - PopupMargin);
         var previewY = Math.Clamp(preferredPreviewY, minPreviewY, maxPreviewY);
 
-        _previewWindow.ShowAt(previewX, previewY);
+        _previewWindow.ShowAt(previewX, previewY, previewSize);
 
         var sideX = previewX + previewSize.Width + PopupGap;
         var sideY = previewY;
 
         if (item.HasStickerCards)
         {
-            _appliedWindow!.ShowAt(sideX, sideY);
+            _appliedWindow!.ShowAt(sideX, sideY, appliedSize);
             sideY += appliedSize.Height + PopupGap;
         }
         else
@@ -308,7 +309,7 @@ public sealed partial class InventoryPage : Page
 
         if (item.HasOrigins)
         {
-            _originsWindow!.ShowAt(sideX, sideY);
+            _originsWindow!.ShowAt(sideX, sideY, originsSize);
             sideY += originsSize.Height + PopupGap;
         }
         else
@@ -318,7 +319,7 @@ public sealed partial class InventoryPage : Page
 
         if (item.HasContainerDrops)
         {
-            _containerDropsWindow!.ShowAt(sideX, sideY);
+            _containerDropsWindow!.ShowAt(sideX, sideY, containerDropsSize);
         }
         else
         {

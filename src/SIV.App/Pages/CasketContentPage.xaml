@@ -28,6 +28,9 @@
         <CommandBar Grid.Row="0" DefaultLabelPosition="Right" IsOpen="False">
             <AppBarButton Label="Fetch Prices" Icon="Shop"
                           Command="{x:Bind ViewModel.FetchPricesCommand}" />
+            <AppBarButton Label="Cancel Fetching" Icon="Cancel"
+                          Command="{x:Bind ViewModel.CancelFetchPricesCommand}"
+                          Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
             <AppBarButton Label="Refresh Storage" Icon="Refresh"
                           Command="{x:Bind ViewModel.RefreshStorageCommand}" />
             <AppBarToggleButton Label="Group Items" Icon="Sort"
@@ -183,7 +186,7 @@
                                 <FontIcon Glyph="&#xE72E;" FontSize="12" Opacity="0.6"
                                           ToolTipService.ToolTip="Temporary trade lock"
                                           Visibility="{x:Bind IsTemporaryTradeLock, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                                <TextBlock Text="{x:Bind TradeLockExpiresText, Mode=OneWay}" FontSize="11" Foreground="#FF9800"
+                                <TextBlock Text="{x:Bind TradeLockRemainingText, Mode=OneWay}" FontSize="11" Foreground="#FF9800"
                                            Visibility="{x:Bind HasTradeLockRemaining, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
                                 <TextBlock Text="{x:Bind GraffitiUsesText, Mode=OneWay}" FontSize="11" Opacity="0.5"
                                            Visibility="{x:Bind IsGraffiti, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
@@ -274,6 +277,16 @@
                         <Run Text="Priced: " FontWeight="SemiBold" />
                         <Run Text="{x:Bind ViewModel.PriceSummary.PricedItems, Mode=OneWay}" />
                     </TextBlock>
+
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center"
+                                Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                        <ToolTipService.ToolTip>
+                            <ToolTip Content="{x:Bind ViewModel.PricingTooltipText, Mode=OneWay}" />
+                        </ToolTipService.ToolTip>
+                        <ProgressRing IsActive="True" Width="14" Height="14" />
+                        <TextBlock Text="{x:Bind ViewModel.PricingStatusText, Mode=OneWay}"
+                                   FontSize="12" VerticalAlignment="Center" Opacity="0.75" />
+                    </StackPanel>
                 </StackPanel>
 
                 <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="16" FontWeight="Bold"

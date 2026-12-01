@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Navigation;
 using SIV.UI.ViewModels;
 
@@ -21,5 +22,11 @@ public sealed partial class GameSelectorPage : Page
             ViewModel = vm;
             Bindings.Update();
         }
+    }
+
+    private void GameList_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (ViewModel?.SelectGameCommand.CanExecute(null) == true)
+            ViewModel.SelectGameCommand.Execute(null);
     }
 }

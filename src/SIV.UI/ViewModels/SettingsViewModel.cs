@@ -28,6 +28,9 @@ public partial class SettingsViewModel : ViewModelBase
     private int _priceRetryDelaySeconds;
 
     [ObservableProperty]
+    private bool _useBulkPriceFeed;
+
+    [ObservableProperty]
     private int _selectedThemeIndex;
 
     [ObservableProperty]
@@ -52,6 +55,7 @@ public partial class SettingsViewModel : ViewModelBase
     public string VersionDescription => $"Version {CurrentVersion}";
 
     public string GitHubUrl => _settings.UpdateRepoUrl;
+    public AppTheme SavedTheme => _settings.Theme;
 
     /// <summary>
     /// Called by the Page after creation to inject live update state from MainViewModel.
@@ -84,6 +88,7 @@ public partial class SettingsViewModel : ViewModelBase
         PriceMaxConcurrency = _settings.PriceMaxConcurrency;
         PriceMaxConsecutiveFailures = _settings.PriceMaxConsecutiveFailures;
         PriceRetryDelaySeconds = _settings.PriceRetryDelaySeconds;
+        UseBulkPriceFeed = _settings.UseBulkPriceFeed;
         SelectedThemeIndex = (int)_settings.Theme;
         EnableIconCache = _settings.EnableIconCache;
         ShowUpdateButton = _settings.ShowUpdateButton;
@@ -91,11 +96,13 @@ public partial class SettingsViewModel : ViewModelBase
         HasChanges = false;
     }
 
+    partial void OnHasChangesChanged(bool value) => SaveCommand.NotifyCanExecuteChanged();
     partial void OnPriceCacheDurationHoursChanged(int value) => HasChanges = true;
     partial void OnPriceRequestDelayMsChanged(int value) => HasChanges = true;
     partial void OnPriceMaxConcurrencyChanged(int value) => HasChanges = true;
     partial void OnPriceMaxConsecutiveFailuresChanged(int value) => HasChanges = true;
     partial void OnPriceRetryDelaySecondsChanged(int value) => HasChanges = true;
+    partial void OnUseBulkPriceFeedChanged(bool value) => HasChanges = true;
     partial void OnSelectedThemeIndexChanged(int value) => HasChanges = true;
     partial void OnEnableIconCacheChanged(bool value) => HasChanges = true;
     partial void OnShowUpdateButtonChanged(bool value) => HasChanges = true;
@@ -103,14 +110,23 @@ public partial class SettingsViewModel : ViewModelBase
 
     public Action? OnSaved { get; set; }
 
-    [RelayCommand]
+    private bool CanSave() => HasChanges;
+
+    [RelayCommand(CanExecute = nameof(CanSave))]
     private async Task SaveAsync()
     {
+        PriceCacheDurationHours = Math.Clamp(PriceCacheDurationHours, 1, 168);
+        PriceRequestDelayMs = Math.Clamp(PriceRequestDelayMs, 200, 30000);
+        PriceMaxConcurrency = Math.Clamp(PriceMaxConcurrency, 1, 16);
+        PriceMaxConsecutiveFailures = Math.Clamp(PriceMaxConsecutiveFailures, 1, 20);
+        PriceRetryDelaySeconds = Math.Clamp(PriceRetryDelaySeconds, 1, 120);
+
         _settings.PriceCacheDurationHours = PriceCacheDurationHours;
         _settings.PriceRequestDelayMs = PriceRequestDelayMs;
         _settings.PriceMaxConcurrency = PriceMaxConcurrency;
         _settings.PriceMaxConsecutiveFailures = PriceMaxConsecutiveFailures;
         _settings.PriceRetryDelaySeconds = PriceRetryDelaySeconds;
+        _settings.UseBulkPriceFeed = UseBulkPriceFeed;
         _settings.Theme = (AppTheme)SelectedThemeIndex;
         _settings.EnableIconCache = EnableIconCache;
         _settings.ShowUpdateButton = ShowUpdateButton;

@@ -87,7 +87,11 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
 
     public void ShowAt(int x, int y)
     {
-        var size = MeasureWindowSize();
+        ShowAt(x, y, MeasureWindowSize());
+    }
+
+    public void ShowAt(int x, int y, SizeInt32 size)
+    {
         _appWindow.MoveAndResize(new RectInt32(x, y, size.Width, size.Height));
         _appWindow.Show(false);
     }
@@ -233,15 +237,15 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         var bestVisibleRatio = -1d;
         var bestRootWidth = CollectionMinWidth;
 
-        for (var columns = 1; columns <= Math.Min(itemCount, maxColumns); columns++)
+        // Compute optimal column count analytically in O(1) instead of running
+        // up to 5 full Measure() + UpdateLayout() passes on non-virtualized WrapGrid items.
+        var maxPossibleCols = Math.Min(itemCount, maxColumns);
+        for (var columns = 1; columns <= maxPossibleCols; columns++)
         {
             var itemsWidth = columns * columnWidth;
-            CollectionItemsControl.Width = itemsWidth;
-            CollectionItemsControl.Measure(new Size(itemsWidth, double.PositiveInfinity));
-            CollectionItemsControl.UpdateLayout();
-
-            var measuredHeight = Math.Max(fallbackItemHeight, Math.Ceiling(CollectionItemsControl.DesiredSize.Height));
-            var visibleRatio = Math.Min(1d, maxViewportHeight / measuredHeight);
+            var rows = (int)Math.Ceiling((double)itemCount / columns);
+            var estimatedHeight = Math.Max(fallbackItemHeight, rows * fallbackItemHeight);
+            var visibleRatio = Math.Min(1d, maxViewportHeight / estimatedHeight);
             var rootWidth = Math.Clamp(Math.Ceiling(itemsWidth + CollectionChromeWidth), CollectionMinWidth, CollectionMaxWidth);
 
             var isBetter = visibleRatio > bestVisibleRatio
@@ -255,7 +259,7 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
 
             bestColumns = columns;
             bestItemsWidth = itemsWidth;
-            bestContentHeight = measuredHeight;
+            bestContentHeight = estimatedHeight;
             bestVisibleRatio = visibleRatio;
             bestRootWidth = rootWidth;
         }

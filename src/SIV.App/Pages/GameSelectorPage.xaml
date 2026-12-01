@@ -16,6 +16,7 @@
             <ListView x:Name="GameList"
                       ItemsSource="{x:Bind ViewModel.Games, Mode=OneWay}"
                       SelectedItem="{x:Bind ViewModel.SelectedGame, Mode=TwoWay}"
+                      DoubleTapped="GameList_DoubleTapped"
                       SelectionMode="Single" MinHeight="100">
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="vm:GameViewModel">

@@ -7,17 +7,22 @@ namespace SIV.App.Converters;
 
 public sealed class HexToRadialGlowBrushConverter : IValueConverter
 {
+    private const int MaxCacheSize = 256;
+    private static readonly Dictionary<string, RadialGradientBrush> Cache = new(StringComparer.OrdinalIgnoreCase);
+
     public object? Convert(object value, Type targetType, object parameter, string language)
     {
         if (value is not string hex || string.IsNullOrWhiteSpace(hex))
             return null;
 
-        hex = hex.TrimStart('#');
+        var key = hex.Trim().TrimStart('#');
+        if (Cache.TryGetValue(key, out var cached))
+            return cached;
 
-        if (!TryParseHexRgb(hex, out var r, out var g, out var b))
+        if (!TryParseHexRgb(key, out var r, out var g, out var b))
             return null;
 
-        return new RadialGradientBrush
+        var brush = new RadialGradientBrush
         {
             Center = new Windows.Foundation.Point(0.5, 0.5),
             RadiusX = 0.5,
@@ -30,6 +35,12 @@ public sealed class HexToRadialGlowBrushConverter : IValueConverter
                 new GradientStop { Color = Color.FromArgb(0, r, g, b), Offset = 1.0 },
             }
         };
+
+        if (Cache.Count >= MaxCacheSize)
+            Cache.Clear();
+        Cache[key] = brush;
+
+        return brush;
     }
 
     private static bool TryParseHexRgb(string hex, out byte r, out byte g, out byte b)

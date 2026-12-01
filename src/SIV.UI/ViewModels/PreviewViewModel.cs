@@ -8,13 +8,16 @@ using System.Collections.ObjectModel;
 
 namespace SIV.UI.ViewModels;
 
-public partial class PreviewViewModel : ViewModelBase
+public partial class PreviewViewModel : ViewModelBase, IDisposable
 {
     private readonly IItemDefinitionProvider _provider;
     private readonly IGCServiceFactory _gcFactory;
     private readonly uint _appId;
     private readonly INavigationService _navigation;
     private CancellationTokenSource? _iconFetchCts;
+    private uint _lastFetchedDefIndex;
+    private int _lastFetchedPaintIndex = -1;
+    private bool _disposed;
 
     [ObservableProperty]
     private ObservableCollection<WeaponInfo> _weapons = [];
@@ -67,9 +70,11 @@ public partial class PreviewViewModel : ViewModelBase
     private bool _isLoadingIcon;
 
     public bool ShowIconNotAvailable => string.IsNullOrEmpty(PreviewIconUrl) && !IsLoadingIcon && SelectedPaintKit is not null;
+    public bool HasExteriorText => !string.IsNullOrEmpty(ExteriorText);
 
     partial void OnIsLoadingIconChanged(bool value) => OnPropertyChanged(nameof(ShowIconNotAvailable));
     partial void OnPreviewIconUrlChanged(string value) => OnPropertyChanged(nameof(ShowIconNotAvailable));
+    partial void OnExteriorTextChanged(string value) => OnPropertyChanged(nameof(HasExteriorText));
 
     public override string Title => "Preview";
 
@@ -106,14 +111,16 @@ public partial class PreviewViewModel : ViewModelBase
     partial void OnSelectedPaintKitChanged(PaintKitInfo? value)
     {
         OnPropertyChanged(nameof(ShowIconNotAvailable));
-        _ = UpdatePreviewAsync();
+        _ = UpdatePreviewAsync(forceIconLookup: true);
     }
+
     partial void OnWearChanged(double value)
     {
         OnPropertyChanged(nameof(WearText));
-        _ = UpdatePreviewAsync();
+        UpdateMetadataOnly();
     }
-    partial void OnSeedChanged(int value) => _ = UpdatePreviewAsync();
+
+    partial void OnSeedChanged(int value) => UpdateMetadataOnly();
 
     partial void OnSearchWeaponTextChanged(string value)
     {
@@ -143,12 +150,27 @@ public partial class PreviewViewModel : ViewModelBase
     // GetItemIconPath uses 0.15f internally, so try that first.
     private static readonly float[] FallbackWears = [0.15f, 0.25f, 0.01f, 0.40f, 0.80f];
 
-    private async Task UpdatePreviewAsync()
+    private void UpdateMetadataOnly()
     {
-        _iconFetchCts?.Cancel();
+        if (SelectedWeapon is null)
+            return;
+
+        var paintIndex = SelectedPaintKit?.PaintIndex ?? 0;
+        PreviewName = _provider.GetMarketHashName(SelectedWeapon.DefIndex, paintIndex, (float)Wear) ?? string.Empty;
+        ExteriorText = paintIndex > 0 ? GetExteriorString((float)Wear) : string.Empty;
+        ExteriorColor = paintIndex > 0 ? GetExteriorColor((float)Wear) : string.Empty;
+    }
+
+    private async Task UpdatePreviewAsync(bool forceIconLookup = false)
+    {
+        if (_disposed)
+            return;
 
         if (SelectedWeapon is null)
         {
+            CancelAndDisposeIconFetchCts();
+            _lastFetchedDefIndex = 0;
+            _lastFetchedPaintIndex = -1;
             PreviewName = string.Empty;
             PreviewIconUrl = string.Empty;
             ExteriorText = string.Empty;
@@ -158,17 +180,33 @@ public partial class PreviewViewModel : ViewModelBase
             return;
         }
 
+        var defIndex = SelectedWeapon.DefIndex;
         var paintIndex = SelectedPaintKit?.PaintIndex ?? 0;
-        var displayName = _provider.GetMarketHashName(
-            SelectedWeapon.DefIndex, paintIndex, (float)Wear);
+        UpdateMetadataOnly();
 
-        PreviewName = displayName ?? string.Empty;
-        ExteriorText = paintIndex > 0 ? GetExteriorString((float)Wear) : string.Empty;
-        ExteriorColor = paintIndex > 0 ? GetExteriorColor((float)Wear) : string.Empty;
+        if (!forceIconLookup && _lastFetchedDefIndex == defIndex && _lastFetchedPaintIndex == paintIndex)
+            return;
 
-        // GetItemIconPath uses hardcoded 0.15f wear for cache lookup
-        var iconHash = _provider.GetItemIconPath(
-            SelectedWeapon.DefIndex, paintIndex);
+        CancelAndDisposeIconFetchCts();
+        _lastFetchedDefIndex = defIndex;
+        _lastFetchedPaintIndex = paintIndex;
+
+        // Check local icon cache across common wears before hitting network
+        var iconHash = _provider.GetItemIconPath(defIndex, paintIndex);
+        if (iconHash is null && paintIndex > 0)
+        {
+            foreach (var fallbackWear in FallbackWears)
+            {
+                var mhn = _provider.GetMarketHashName(defIndex, paintIndex, fallbackWear);
+                if (mhn is null) continue;
+                var cached = _provider.ResolveIconHash(mhn);
+                if (cached is not null)
+                {
+                    iconHash = cached;
+                    break;
+                }
+            }
+        }
 
         if (iconHash is not null)
         {
@@ -203,23 +241,19 @@ public partial class PreviewViewModel : ViewModelBase
             {
                 cts.Token.ThrowIfCancellationRequested();
 
-                var mhn = _provider.GetMarketHashName(
-                    SelectedWeapon.DefIndex, paintIndex, fallbackWear);
+                var mhn = _provider.GetMarketHashName(defIndex, paintIndex, fallbackWear);
                 if (mhn is null)
                     continue;
 
                 await gcService.FetchIconsFromMarketAsync([mhn], cts.Token);
 
-                // Check if the icon was resolved (cache key matches GetItemIconPath's 0.15f lookup)
-                iconHash = _provider.GetItemIconPath(
-                    SelectedWeapon.DefIndex, paintIndex);
+                iconHash = _provider.GetItemIconPath(defIndex, paintIndex);
                 if (iconHash is not null)
                 {
                     PreviewIconUrl = SteamIconUrl.Normalize(iconHash, "720x420");
                     return;
                 }
 
-                // Also check via ResolveIconHash for non-0.15f exteriors
                 var resolved = _provider.ResolveIconHash(mhn);
                 if (resolved is not null)
                 {
@@ -232,18 +266,31 @@ public partial class PreviewViewModel : ViewModelBase
         }
         catch (OperationCanceledException)
         {
-            // Selection changed, ignore
+            // Selection changed or navigated back
         }
         finally
         {
-            if (_iconFetchCts == cts)
+            if (ReferenceEquals(_iconFetchCts, cts))
+            {
                 IsLoadingIcon = false;
+                _iconFetchCts = null;
+            }
+            cts.Dispose();
         }
+    }
+
+    private void CancelAndDisposeIconFetchCts()
+    {
+        var old = _iconFetchCts;
+        _iconFetchCts = null;
+        if (old is null) return;
+        try { old.Cancel(); } catch { }
+        old.Dispose();
     }
 
     private static string GetExteriorString(float wear) => wear switch
     {
-        <= 0.07f => "Factory New",
+        < 0.07f => "Factory New",
         < 0.15f => "Minimal Wear",
         < 0.38f => "Field-Tested",
         < 0.45f => "Well-Worn",
@@ -252,7 +299,7 @@ public partial class PreviewViewModel : ViewModelBase
 
     private static string GetExteriorColor(float wear) => wear switch
     {
-        <= 0.07f => "#4CAF50",
+        < 0.07f => "#4CAF50",
         < 0.15f => "#8BC34A",
         < 0.38f => "#FFC107",
         < 0.45f => "#FF9800",
@@ -260,5 +307,16 @@ public partial class PreviewViewModel : ViewModelBase
     };
 
     [RelayCommand]
-    private void GoBack() => _navigation.GoBack();
+    private void GoBack()
+    {
+        CancelAndDisposeIconFetchCts();
+        _navigation.GoBack();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        CancelAndDisposeIconFetchCts();
+    }
 }

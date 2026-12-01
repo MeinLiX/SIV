@@ -120,12 +120,21 @@
                         <StackPanel x:Name="PricingSection" Spacing="4" Visibility="Collapsed">
                             <TextBlock Text="Pricing" Style="{StaticResource SubtitleTextBlockStyle}" Margin="1,8,0,16" />
 
+                            <controls:SettingsCard Header="Fast CS2 Bulk Prices (CSGOTrader)"
+                                                   Description="Download a cached Steam Market price snapshot for instant inventory and storage valuation, then lazily refine visible items live">
+                                <controls:SettingsCard.HeaderIcon>
+                                    <FontIcon Glyph="&#xE945;" />
+                                </controls:SettingsCard.HeaderIcon>
+                                <ToggleSwitch IsOn="{x:Bind ViewModel.UseBulkPriceFeed, Mode=TwoWay}" />
+                            </controls:SettingsCard>
+
                             <controls:SettingsCard Header="Price Cache Duration"
                                                    Description="How long cached prices remain valid (hours)">
                                 <controls:SettingsCard.HeaderIcon>
                                     <FontIcon Glyph="&#xE823;" />
                                 </controls:SettingsCard.HeaderIcon>
                                 <NumberBox Value="{x:Bind ViewModel.PriceCacheDurationHours, Mode=TwoWay}"
+                                           ValueChanged="NumberBox_ValueChanged"
                                            Minimum="1" Maximum="168" SpinButtonPlacementMode="Compact" />
                             </controls:SettingsCard>
 
@@ -135,6 +144,7 @@
                                     <FontIcon Glyph="&#xE916;" />
                                 </controls:SettingsCard.HeaderIcon>
                                 <NumberBox Value="{x:Bind ViewModel.PriceRequestDelayMs, Mode=TwoWay}"
+                                           ValueChanged="NumberBox_ValueChanged"
                                            Minimum="200" Maximum="30000" SpinButtonPlacementMode="Compact"
                                            SmallChange="100" LargeChange="500" />
                             </controls:SettingsCard>
@@ -145,6 +155,7 @@
                                     <FontIcon Glyph="&#xE71D;" />
                                 </controls:SettingsCard.HeaderIcon>
                                 <NumberBox Value="{x:Bind ViewModel.PriceMaxConcurrency, Mode=TwoWay}"
+                                           ValueChanged="NumberBox_ValueChanged"
                                            Minimum="1" Maximum="16" SpinButtonPlacementMode="Compact" />
                             </controls:SettingsCard>
 
@@ -154,6 +165,7 @@
                                     <FontIcon Glyph="&#xE7BA;" />
                                 </controls:SettingsCard.HeaderIcon>
                                 <NumberBox Value="{x:Bind ViewModel.PriceMaxConsecutiveFailures, Mode=TwoWay}"
+                                           ValueChanged="NumberBox_ValueChanged"
                                            Minimum="1" Maximum="20" SpinButtonPlacementMode="Compact" />
                             </controls:SettingsCard>
 
@@ -163,6 +175,7 @@
                                     <FontIcon Glyph="&#xE895;" />
                                 </controls:SettingsCard.HeaderIcon>
                                 <NumberBox Value="{x:Bind ViewModel.PriceRetryDelaySeconds, Mode=TwoWay}"
+                                           ValueChanged="NumberBox_ValueChanged"
                                            Minimum="1" Maximum="120" SpinButtonPlacementMode="Compact" />
                             </controls:SettingsCard>
                         </StackPanel>

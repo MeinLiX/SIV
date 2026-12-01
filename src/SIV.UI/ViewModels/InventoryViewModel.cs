@@ -19,7 +19,14 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
     private bool _shouldAutoLoadOnActivate;
     private IReadOnlyList<InventoryItem> _allItems = [];
+    private Dictionary<uint, string> _iconByDefIndex = [];
+    private Dictionary<string, List<InventoryItemViewModel>> _itemsByMhn = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, List<InventoryGroupViewModel>> _groupsByMhn = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _pricingCts;
+    private CancellationTokenSource? _searchDebounceCts;
+    private CancellationTokenSource? _summaryThrottleCts;
+    private bool _itemsFilterDirty = true;
+    private bool _groupsFilterDirty = true;
     private bool _disposed;
 
     public Action<CasketDetailViewModel>? ShowCasketDialog { get; set; }
@@ -189,15 +196,13 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
         try
         {
-            var marketNames = _allItems
-                .Where(i => i.CanFetchMarketPrice && !string.IsNullOrEmpty(i.MarketHashName))
+            var marketNames = Items
+                .Where(i => i.CanFetchPrice && !string.IsNullOrEmpty(i.MarketHashName))
                 .Select(i => i.MarketHashName)
-                .Distinct()
+                .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
             await _pricingService.StartPriceFetchAsync(_appId, marketNames, _pricingCts.Token);
-
-            await LoadCachedPricesAsync(_pricingCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -267,22 +272,33 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private void ApplyPriceToAll(string marketHashName, decimal price, DateTime? updatedAt = null)
+    private void ApplyPriceToAll(string marketHashName, decimal price, DateTime? updatedAt = null, bool immediateSummary = true)
     {
         PropagatePrice(marketHashName, price, updatedAt);
-        UpdateSummary();
+        if (immediateSummary)
+            UpdateSummary();
+        else
+            ScheduleSummaryUpdate();
     }
 
     private void PropagatePrice(string marketHashName, decimal price, DateTime? updatedAt)
     {
-        foreach (var item in Items.Where(i => i.MarketHashName == marketHashName))
+        if (string.IsNullOrEmpty(marketHashName))
+            return;
+
+        if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
         {
-            item.PriceUsd = price;
-            item.PriceUpdatedAt = updatedAt;
+            foreach (var item in matchedItems)
+            {
+                item.PriceUsd = price;
+                item.PriceUpdatedAt = updatedAt;
+            }
         }
-        foreach (var group in Groups.Where(g => g.MarketHashName == marketHashName))
+
+        if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
         {
-            group.UpdatePrice(price);
+            foreach (var group in matchedGroups)
+                group.UpdatePrice(price);
         }
     }
 
@@ -353,6 +369,11 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
     public string MarketLinkTooltip => SteamMarketUrl.GetTooltip(_settingsService.OpenLinkIn);
 
+    public void RefreshSettingsBindings()
+    {
+        OnPropertyChanged(nameof(MarketLinkTooltip));
+    }
+
     [RelayCommand]
     private void OpenGroupDetails(InventoryGroupViewModel group)
     {
@@ -388,10 +409,42 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         _navigation.NavigateTo(vm);
     }
 
-    partial void OnSearchTextChanged(string value) => ApplyFilter();
-    partial void OnIsGroupedChanged(bool value) => ApplyFilter();
-    partial void OnHideNonMarketableChanged(bool value) => ApplyFilter();
-    partial void OnSelectedTypeFilterChanged(string value) => ApplyFilter();
+    partial void OnSearchTextChanged(string value) => ScheduleDebouncedFilter();
+    partial void OnIsGroupedChanged(bool value) => ApplyFilter(rebuildInactive: false);
+    partial void OnHideNonMarketableChanged(bool value) => ApplyFilter(markAllDirty: true);
+    partial void OnSelectedTypeFilterChanged(string value) => ApplyFilter(markAllDirty: true);
+
+    private void ScheduleDebouncedFilter()
+    {
+        _itemsFilterDirty = true;
+        _groupsFilterDirty = true;
+
+        if (_uiContext is null)
+        {
+            ApplyFilter();
+            return;
+        }
+
+        CancelAndDisposeCts(ref _searchDebounceCts);
+        var cts = new CancellationTokenSource();
+        _searchDebounceCts = cts;
+        _ = RunDebouncedFilterAsync(cts);
+    }
+
+    private async Task RunDebouncedFilterAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(150, cts.Token);
+            if (_disposed || cts.IsCancellationRequested)
+                return;
+
+            ApplyFilter();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
 
     public async Task ResolveHoverIconsAsync(InventoryItemViewModel item, CancellationToken ct)
     {
@@ -399,9 +452,7 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         if (provider is null)
             return;
 
-        provider.GetContainerDrops(item.Source.DefIndex);
-        var iconByDefIndex = BuildIconMap(_allItems);
-        ResolveOriginIcons(item.Origins, iconByDefIndex, provider);
+        ResolveOriginIcons(item.Origins, _iconByDefIndex, provider);
 
         var unresolvedMhns = new List<string>();
 
@@ -427,17 +478,17 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         var gcService = _gcFactory.Create(gameDef);
         await gcService.FetchIconsFromMarketAsync(unresolvedMhns, ct);
 
-        provider.GetContainerDrops(item.Source.DefIndex);
-        ResolveOriginIcons(item.Origins, iconByDefIndex, provider);
+        item.ContainerDrops = provider.GetContainerDrops(item.Source.DefIndex);
+        ResolveOriginIcons(item.Origins, _iconByDefIndex, provider);
     }
 
     private void BuildGroups()
     {
         var provider = _gcFactory.GetItemDefinitionProvider(_appId);
-        var iconByDefIndex = BuildIconMap(_allItems);
+        _iconByDefIndex = BuildIconMap(_allItems);
 
         InventoryItemViewModel CreateVm(InventoryItem item)
-            => CreateViewModel(item, provider, iconByDefIndex);
+            => CreateViewModel(item, provider, _iconByDefIndex);
 
         var itemVms = _allItems
             .Where(i => i.ContainedInCasketId == 0)
@@ -457,6 +508,8 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
         Groups = new ObservableCollection<InventoryGroupViewModel>(grouped);
 
+        RebuildPriceIndexes();
+
         var types = Items
             .Select(i => i.BaseName)
             .Where(t => !string.IsNullOrWhiteSpace(t))
@@ -467,49 +520,120 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         if (!AvailableTypes.Contains(SelectedTypeFilter))
             SelectedTypeFilter = "All";
 
-        ApplyFilter();
+        ApplyFilter(markAllDirty: true);
     }
 
-    private void ApplyFilter()
+    private void RebuildPriceIndexes()
     {
-        IEnumerable<InventoryGroupViewModel> filteredGroups = Groups;
-        IEnumerable<InventoryItemViewModel> filteredItems = Items;
-
-        if (HideNonMarketable)
+        var itemsMap = new Dictionary<string, List<InventoryItemViewModel>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in Items)
         {
-            filteredItems = filteredItems.Where(i => i.IsMarketable);
-            filteredGroups = filteredGroups.Where(g => g.Items.Any(i => i.IsMarketable));
+            if (string.IsNullOrEmpty(item.MarketHashName)) continue;
+            if (!itemsMap.TryGetValue(item.MarketHashName, out var list))
+            {
+                list = [];
+                itemsMap[item.MarketHashName] = list;
+            }
+            list.Add(item);
+        }
+        _itemsByMhn = itemsMap;
+
+        var groupsMap = new Dictionary<string, List<InventoryGroupViewModel>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var group in Groups)
+        {
+            if (string.IsNullOrEmpty(group.MarketHashName)) continue;
+            if (!groupsMap.TryGetValue(group.MarketHashName, out var list))
+            {
+                list = [];
+                groupsMap[group.MarketHashName] = list;
+            }
+            list.Add(group);
+        }
+        _groupsByMhn = groupsMap;
+    }
+
+    private void ApplyFilter(bool markAllDirty = true, bool rebuildInactive = false)
+    {
+        if (markAllDirty)
+        {
+            _itemsFilterDirty = true;
+            _groupsFilterDirty = true;
         }
 
-        if (SelectedTypeFilter != "All" && !string.IsNullOrEmpty(SelectedTypeFilter))
+        var term = string.IsNullOrWhiteSpace(SearchText) ? null : SearchText.Trim();
+        var hasTypeFilter = SelectedTypeFilter != "All" && !string.IsNullOrEmpty(SelectedTypeFilter);
+
+        if ((IsGrouped && _groupsFilterDirty) || rebuildInactive)
         {
-            filteredItems = filteredItems.Where(i =>
-                i.BaseName.Equals(SelectedTypeFilter, StringComparison.OrdinalIgnoreCase));
-            filteredGroups = filteredGroups.Where(g =>
-                g.Items.Any(i => i.BaseName.Equals(SelectedTypeFilter, StringComparison.OrdinalIgnoreCase)));
+            IEnumerable<InventoryGroupViewModel> filteredGroups = Groups;
+            if (HideNonMarketable)
+                filteredGroups = filteredGroups.Where(g => g.Items.Any(i => i.IsMarketable));
+            if (hasTypeFilter)
+                filteredGroups = filteredGroups.Where(g =>
+                    g.Items.Any(i => i.BaseName.Equals(SelectedTypeFilter, StringComparison.OrdinalIgnoreCase)));
+            if (term is not null)
+                filteredGroups = filteredGroups.Where(g =>
+                    g.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || g.MarketHashName.Contains(term, StringComparison.OrdinalIgnoreCase));
+
+            FilteredGroups = new ObservableCollection<InventoryGroupViewModel>(SortHelper.SortGroups(filteredGroups, Sort));
+            _groupsFilterDirty = false;
         }
 
-        if (!string.IsNullOrWhiteSpace(SearchText))
+        if ((!IsGrouped && _itemsFilterDirty) || rebuildInactive)
         {
-            var term = SearchText.Trim();
-            filteredGroups = filteredGroups.Where(g =>
-                g.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || g.MarketHashName.Contains(term, StringComparison.OrdinalIgnoreCase));
-            filteredItems = filteredItems.Where(i =>
-                i.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || i.MarketHashName.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || i.TechnicalSummary.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || i.StickersSummary.Contains(term, StringComparison.OrdinalIgnoreCase)
-                || i.KeychainSummary.Contains(term, StringComparison.OrdinalIgnoreCase));
+            IEnumerable<InventoryItemViewModel> filteredItems = Items;
+            if (HideNonMarketable)
+                filteredItems = filteredItems.Where(i => i.IsMarketable);
+            if (hasTypeFilter)
+                filteredItems = filteredItems.Where(i =>
+                    i.BaseName.Equals(SelectedTypeFilter, StringComparison.OrdinalIgnoreCase));
+            if (term is not null)
+                filteredItems = filteredItems.Where(i =>
+                    i.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || i.MarketHashName.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || i.TechnicalSummary.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || i.StickersSummary.Contains(term, StringComparison.OrdinalIgnoreCase)
+                    || i.KeychainSummary.Contains(term, StringComparison.OrdinalIgnoreCase));
+
+            FilteredItems = new ObservableCollection<InventoryItemViewModel>(SortHelper.SortItems(filteredItems, Sort));
+            _itemsFilterDirty = false;
         }
-
-        filteredItems = SortHelper.SortItems(filteredItems, Sort);
-        filteredGroups = SortHelper.SortGroups(filteredGroups, Sort);
-
-        FilteredGroups = new ObservableCollection<InventoryGroupViewModel>(filteredGroups);
-        FilteredItems = new ObservableCollection<InventoryItemViewModel>(filteredItems);
 
         UpdateSummary();
+    }
+
+    private void ScheduleSummaryUpdate()
+    {
+        if (_uiContext is null)
+        {
+            UpdateSummary();
+            return;
+        }
+
+        if (_summaryThrottleCts is not null)
+            return;
+
+        var cts = new CancellationTokenSource();
+        _summaryThrottleCts = cts;
+        _ = RunThrottledSummaryAsync(cts);
+    }
+
+    private async Task RunThrottledSummaryAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(150, cts.Token);
+            if (_disposed || cts.IsCancellationRequested)
+                return;
+
+            _summaryThrottleCts = null;
+            cts.Dispose();
+            UpdateSummary();
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
 
@@ -586,9 +710,9 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
             return;
 
         if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => { if (!_disposed) ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt); }, null);
+            _uiContext.Post(_ => { if (!_disposed) ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt, immediateSummary: false); }, null);
         else
-            ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt);
+            ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt, immediateSummary: false);
     }
 
     public void Dispose()
@@ -600,13 +724,18 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         _pricingService.OnPriceFetched -= OnSinglePriceFetched;
         ShowCasketDialog = null;
 
-        var cts = _pricingCts;
-        _pricingCts = null;
-        if (cts is not null)
-        {
-            try { cts.Cancel(); } catch { }
-            cts.Dispose();
-        }
+        CancelAndDisposeCts(ref _pricingCts);
+        CancelAndDisposeCts(ref _searchDebounceCts);
+        CancelAndDisposeCts(ref _summaryThrottleCts);
+    }
+
+    private static void CancelAndDisposeCts(ref CancellationTokenSource? ctsField)
+    {
+        var cts = ctsField;
+        ctsField = null;
+        if (cts is null) return;
+        try { cts.Cancel(); } catch { }
+        cts.Dispose();
     }
 
     private void ApplyPricingProgress(PriceFetchProgress progress)

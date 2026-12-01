@@ -94,7 +94,9 @@ public partial class InventoryItemViewModel : ObservableObject
     partial void OnPriceUsdChanged(decimal? value)
     {
         OnPropertyChanged(nameof(PriceDisplayText));
+        OnPropertyChanged(nameof(PriceStatusText));
         OnPropertyChanged(nameof(HasPrice));
+        OnPropertyChanged(nameof(ShowPriceSpinner));
     }
 
     [ObservableProperty]
@@ -104,10 +106,54 @@ public partial class InventoryItemViewModel : ObservableObject
         ? $"Updated: {PriceUpdatedAt.Value.ToLocalTime():g}"
         : string.Empty;
 
-    partial void OnPriceUpdatedAtChanged(DateTime? value) => OnPropertyChanged(nameof(PriceUpdatedAtText));
+    public string PriceTooltipText => PriceUpdatedAt.HasValue
+        ? PriceUpdatedAtText
+        : IsPriceUnavailable
+            ? "No Steam Market listings found"
+            : IsPriceLoading
+                ? "Fetching market price..."
+                : string.Empty;
+
+    partial void OnPriceUpdatedAtChanged(DateTime? value)
+    {
+        OnPropertyChanged(nameof(PriceUpdatedAtText));
+        OnPropertyChanged(nameof(PriceTooltipText));
+    }
 
     [ObservableProperty]
     private bool _isRefreshingPrice;
+
+    partial void OnIsRefreshingPriceChanged(bool value) => OnPropertyChanged(nameof(ShowPriceSpinner));
+
+    [ObservableProperty]
+    private bool _isPriceLoading;
+
+    partial void OnIsPriceLoadingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(PriceStatusText));
+        OnPropertyChanged(nameof(PriceTooltipText));
+        OnPropertyChanged(nameof(ShowPriceSpinner));
+    }
+
+    [ObservableProperty]
+    private bool _isPriceUnavailable;
+
+    partial void OnIsPriceUnavailableChanged(bool value)
+    {
+        OnPropertyChanged(nameof(PriceStatusText));
+        OnPropertyChanged(nameof(PriceTooltipText));
+        OnPropertyChanged(nameof(ShowPriceSpinner));
+    }
+
+    public bool ShowPriceSpinner => IsRefreshingPrice || (IsPriceLoading && !PriceUsd.HasValue && !IsPriceUnavailable);
+
+    public string PriceStatusText => PriceUsd.HasValue
+        ? $"${PriceUsd.Value:N2}"
+        : IsPriceUnavailable
+            ? "N/A"
+            : IsPriceLoading && CanFetchPrice
+                ? "..."
+                : "—";
 
     [ObservableProperty]
     private decimal? _casketTotalPriceUsd;

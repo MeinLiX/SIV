@@ -81,19 +81,25 @@
             </StackPanel>
         </Grid>
 
-        <StackPanel Grid.Row="2" Margin="16,4"
-                    Visibility="{x:Bind ViewModel.ShowToolbarLoadingState, Mode=OneWay, Converter={StaticResource BoolToVis}}">
-            <ProgressBar IsIndeterminate="True" />
-            <TextBlock Text="{x:Bind ViewModel.StatusText, Mode=OneWay}" Opacity="0.7" Margin="0,4"
-                       Visibility="{x:Bind ViewModel.ShowToolbarStatusText, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+        <StackPanel Grid.Row="2" Margin="16,4" Spacing="4">
+            <StackPanel Visibility="{x:Bind ViewModel.ShowToolbarLoadingState, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                <ProgressBar IsIndeterminate="True" />
+                <TextBlock Text="{x:Bind ViewModel.StatusText, Mode=OneWay}" Opacity="0.7" Margin="0,4"
+                           Visibility="{x:Bind ViewModel.ShowToolbarStatusText, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+            </StackPanel>
+
+            <InfoBar Severity="Error" IsClosable="True"
+                     IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
+                     Closed="ErrorBar_Closed"
+                     Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}" />
+
+            <InfoBar Severity="Warning" IsClosable="False"
+                     IsOpen="{x:Bind ViewModel.IsRateLimited, Mode=OneWay}"
+                     Message="{x:Bind ViewModel.RateLimitBannerMessage, Mode=OneWay}" />
         </StackPanel>
 
-        <InfoBar Grid.Row="2" Severity="Error" IsClosable="True"
-                 IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
-                 Closed="ErrorBar_Closed"
-                 Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}" Margin="16,4" />
-
-        <ListView Grid.Row="3" ItemsSource="{x:Bind ViewModel.FilteredItems, Mode=OneWay}"
+        <ListView x:Name="ItemsListView" Grid.Row="3" ItemsSource="{x:Bind ViewModel.FilteredItems, Mode=OneWay}"
+                  ContainerContentChanging="InventoryList_ContainerContentChanging"
                   Padding="8,0" SelectionMode="None"
                   Visibility="{x:Bind ViewModel.IsGrouped, Mode=OneWay, Converter={StaticResource InverseBoolToVis}}">
             <ListView.ItemTemplate>
@@ -170,8 +176,8 @@
                         <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right"
                                     Orientation="Horizontal" Spacing="4">
                             <TextBlock VerticalAlignment="Center" FontWeight="SemiBold"
-                                       Text="{x:Bind PriceUsd, Mode=OneWay, Converter={StaticResource DecimalFormat}}"
-                                       ToolTipService.ToolTip="{x:Bind PriceUpdatedAtText, Mode=OneWay}" />
+                                       Text="{x:Bind PriceStatusText, Mode=OneWay}"
+                                       ToolTipService.ToolTip="{x:Bind PriceTooltipText, Mode=OneWay}" />
                             <Button Content="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11"
                                     ToolTipService.ToolTip="Refresh Price" Padding="4,2"
                                     Command="{Binding ElementName=RootPage, Path=ViewModel.RefreshItemPriceCommand}"
@@ -182,8 +188,8 @@
                                     Command="{Binding ElementName=RootPage, Path=ViewModel.OpenMarketListingCommand}"
                                     CommandParameter="{x:Bind MarketHashName}"
                                     Visibility="{x:Bind CanFetchPrice, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                            <ProgressRing IsActive="{x:Bind IsRefreshingPrice, Mode=OneWay}" Width="16" Height="16"
-                                          Visibility="{x:Bind IsRefreshingPrice, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                            <ProgressRing IsActive="{x:Bind ShowPriceSpinner, Mode=OneWay}" Width="14" Height="14"
+                                          Visibility="{x:Bind ShowPriceSpinner, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
                         </StackPanel>
 
                         <StackPanel Grid.Column="3" VerticalAlignment="Center" Orientation="Horizontal" Spacing="6">
@@ -206,7 +212,8 @@
             </ListView.ItemTemplate>
         </ListView>
 
-        <ListView Grid.Row="3" ItemsSource="{x:Bind ViewModel.FilteredGroups, Mode=OneWay}"
+        <ListView x:Name="GroupsListView" Grid.Row="3" ItemsSource="{x:Bind ViewModel.FilteredGroups, Mode=OneWay}"
+                  ContainerContentChanging="InventoryList_ContainerContentChanging"
                   Padding="8,0" SelectionMode="None"
                   Visibility="{x:Bind ViewModel.IsGrouped, Mode=OneWay, Converter={StaticResource BoolToVis}}">
             <ListView.ItemTemplate>
@@ -255,10 +262,11 @@
                             </StackPanel>
                         </StackPanel>
 
-                        <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
-                            <TextBlock Text="{x:Bind UnitPriceUsd, Mode=OneWay, Converter={StaticResource DecimalFormat}}"
+                        <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right"
+                                    ToolTipService.ToolTip="{x:Bind PriceTooltipText, Mode=OneWay}">
+                            <TextBlock Text="{x:Bind UnitPriceDisplay, Mode=OneWay}"
                                        HorizontalAlignment="Right" Opacity="0.7" FontSize="12" />
-                            <TextBlock Text="{x:Bind TotalPriceUsd, Mode=OneWay, Converter={StaticResource DecimalFormat}}"
+                            <TextBlock Text="{x:Bind TotalPriceDisplay, Mode=OneWay}"
                                        HorizontalAlignment="Right" FontWeight="SemiBold" />
                         </StackPanel>
 
@@ -273,8 +281,8 @@
                                     Command="{Binding ElementName=RootPage, Path=ViewModel.OpenMarketListingCommand}"
                                     CommandParameter="{x:Bind MarketHashName}"
                                     Visibility="{x:Bind CanFetchPrice, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
-                            <ProgressRing IsActive="{x:Bind IsRefreshingPrice, Mode=OneWay}" Width="16" Height="16"
-                                          Visibility="{x:Bind IsRefreshingPrice, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+                            <ProgressRing IsActive="{x:Bind ShowPriceSpinner, Mode=OneWay}" Width="14" Height="14"
+                                          Visibility="{x:Bind ShowPriceSpinner, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
                         </StackPanel>
 
                         <Button Grid.Column="4" Content="Details"

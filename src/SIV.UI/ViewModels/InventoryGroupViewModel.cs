@@ -20,8 +20,42 @@ public partial class InventoryGroupViewModel : ObservableObject
     [ObservableProperty]
     private decimal? _unitPriceUsd;
 
+    partial void OnUnitPriceUsdChanged(decimal? value)
+    {
+        OnPropertyChanged(nameof(UnitPriceDisplay));
+        OnPropertyChanged(nameof(ShowPriceSpinner));
+    }
+
     [ObservableProperty]
     private decimal? _totalPriceUsd;
+
+    partial void OnTotalPriceUsdChanged(decimal? value) => OnPropertyChanged(nameof(TotalPriceDisplay));
+
+    [ObservableProperty]
+    private DateTime? _priceUpdatedAt;
+
+    partial void OnPriceUpdatedAtChanged(DateTime? value) => OnPropertyChanged(nameof(PriceTooltipText));
+
+    [ObservableProperty]
+    private bool _isPriceLoading;
+
+    partial void OnIsPriceLoadingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(UnitPriceDisplay));
+        OnPropertyChanged(nameof(PriceTooltipText));
+        OnPropertyChanged(nameof(ShowPriceSpinner));
+    }
+
+    [ObservableProperty]
+    private bool _isPriceUnavailable;
+
+    partial void OnIsPriceUnavailableChanged(bool value)
+    {
+        OnPropertyChanged(nameof(UnitPriceDisplay));
+        OnPropertyChanged(nameof(TotalPriceDisplay));
+        OnPropertyChanged(nameof(PriceTooltipText));
+        OnPropertyChanged(nameof(ShowPriceSpinner));
+    }
 
     [ObservableProperty]
     private bool _isCasketGroup;
@@ -37,6 +71,32 @@ public partial class InventoryGroupViewModel : ObservableObject
 
     [ObservableProperty]
     private bool _isRefreshingPrice;
+
+    partial void OnIsRefreshingPriceChanged(bool value) => OnPropertyChanged(nameof(ShowPriceSpinner));
+
+    public bool ShowPriceSpinner => IsRefreshingPrice || (IsPriceLoading && !UnitPriceUsd.HasValue && !IsPriceUnavailable);
+
+    public string UnitPriceDisplay => UnitPriceUsd.HasValue
+        ? $"${UnitPriceUsd.Value:N2}"
+        : IsPriceUnavailable
+            ? "N/A"
+            : IsPriceLoading && CanFetchPrice
+                ? "..."
+                : "—";
+
+    public string TotalPriceDisplay => TotalPriceUsd.HasValue
+        ? $"${TotalPriceUsd.Value:N2}"
+        : IsPriceUnavailable
+            ? "N/A"
+            : "—";
+
+    public string PriceTooltipText => PriceUpdatedAt.HasValue
+        ? $"Updated: {PriceUpdatedAt.Value.ToLocalTime():g}"
+        : IsPriceUnavailable
+            ? "No Steam Market listings found"
+            : IsPriceLoading
+                ? "Fetching market price..."
+                : string.Empty;
 
     [ObservableProperty]
     private bool _isMarketable;
@@ -99,9 +159,13 @@ public partial class InventoryGroupViewModel : ObservableObject
         Items = new ObservableCollection<InventoryItemViewModel>(list);
     }
 
-    public void UpdatePrice(decimal? unitPrice)
+    public void UpdatePrice(decimal? unitPrice, DateTime? updatedAt = null, bool isUnavailable = false)
     {
         UnitPriceUsd = unitPrice;
         TotalPriceUsd = unitPrice.HasValue ? unitPrice.Value * Count : null;
+        if (updatedAt.HasValue)
+            PriceUpdatedAt = updatedAt;
+        IsPriceUnavailable = isUnavailable && !unitPrice.HasValue;
+        IsPriceLoading = false;
     }
 }

@@ -18,11 +18,18 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     private readonly uint _appId;
     private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
     private bool _shouldAutoLoadOnActivate;
+    private const string VisibleScopeId = "inventory:visible";
+    private const string PrefetchScopeId = "inventory:prefetch";
+
     private IReadOnlyList<InventoryItem> _allItems = [];
     private Dictionary<uint, string> _iconByDefIndex = [];
     private Dictionary<string, List<InventoryItemViewModel>> _itemsByMhn = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, List<InventoryGroupViewModel>> _groupsByMhn = new(StringComparer.OrdinalIgnoreCase);
+    private HashSet<string> _activeVisibleMhns = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CancellationTokenSource _lifecycleCts = new();
     private CancellationTokenSource? _pricingCts;
+    private CancellationTokenSource? _hoverPriceCts;
+    private CancellationTokenSource? _rateLimitTimerCts;
     private CancellationTokenSource? _searchDebounceCts;
     private CancellationTokenSource? _summaryThrottleCts;
     private bool _itemsFilterDirty = true;
@@ -73,6 +80,12 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private int _pricingFailed;
 
+    [ObservableProperty]
+    private bool _isRateLimited;
+
+    [ObservableProperty]
+    private string _rateLimitBannerMessage = string.Empty;
+
     public string PricingStatusText =>
         PricingTotal > 0 ? $"{PricingProgress} / {PricingTotal}" : string.Empty;
 
@@ -111,6 +124,8 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
         _pricingService.OnProgressChanged += OnPricingProgress;
         _pricingService.OnPriceFetched += OnSinglePriceFetched;
+        _pricingService.OnRateLimitStateChanged += OnRateLimitStateChanged;
+        ApplyRateLimitStatus(_pricingService.CurrentRateLimitStatus);
         Sort.PropertyChanged += (_, _) => ApplyFilter();
         PropertyChanged += (_, e) =>
         {
@@ -162,6 +177,9 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
             StatusText = "Loading cached prices...";
             await LoadCachedPricesAsync(ct);
+
+            if (_settingsService.UseBulkPriceFeed)
+                _ = LoadBulkPricesAsync(_lifecycleCts.Token);
 
             StatusText = $"Loaded {_allItems.Count} items";
         }
@@ -235,9 +253,10 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         item.IsRefreshingPrice = true;
         try
         {
-            var result = await _pricingService.FetchSinglePriceAsync(item.MarketHashName, forceRefresh: true, ct);
-            if (result?.PriceUSD is { } price)
-                ApplyPriceToAll(item.MarketHashName, price, result.UpdatedAt);
+            var result = await _pricingService.RequestPriorityPriceAsync(
+                item.MarketHashName, MarketPricePriority.Immediate, (int)_appId, forceRefresh: true, ct);
+            if (result is not null)
+                ApplyPriceResult(result, immediateSummary: true);
         }
         catch (Exception ex)
         {
@@ -258,9 +277,10 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         group.IsRefreshingPrice = true;
         try
         {
-            var result = await _pricingService.FetchSinglePriceAsync(group.MarketHashName, forceRefresh: true, ct);
-            if (result?.PriceUSD is { } price)
-                ApplyPriceToAll(group.MarketHashName, price, result.UpdatedAt);
+            var result = await _pricingService.RequestPriorityPriceAsync(
+                group.MarketHashName, MarketPricePriority.Immediate, (int)_appId, forceRefresh: true, ct);
+            if (result is not null)
+                ApplyPriceResult(result, immediateSummary: true);
         }
         catch (Exception ex)
         {
@@ -272,34 +292,204 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         }
     }
 
-    private void ApplyPriceToAll(string marketHashName, decimal price, DateTime? updatedAt = null, bool immediateSummary = true)
+    public void UpdateVisibleMarketNames(
+        IReadOnlyCollection<string> visibleNames,
+        IReadOnlyCollection<string>? prefetchNames = null)
     {
-        PropagatePrice(marketHashName, price, updatedAt);
-        if (immediateSummary)
-            UpdateSummary();
-        else
-            ScheduleSummaryUpdate();
-    }
-
-    private void PropagatePrice(string marketHashName, decimal price, DateTime? updatedAt)
-    {
-        if (string.IsNullOrEmpty(marketHashName))
+        if (_disposed)
             return;
 
+        var visibleSet = new HashSet<string>(
+            visibleNames.Where(n => !string.IsNullOrWhiteSpace(n)),
+            StringComparer.OrdinalIgnoreCase);
+
+        // Clear loading indicator on items scrolled out of the visible viewport.
+        foreach (var prev in _activeVisibleMhns)
+        {
+            if (!visibleSet.Contains(prev))
+                SetPriceLoadingState(prev, isLoading: false);
+        }
+
+        _activeVisibleMhns = visibleSet;
+
+        // Mark currently visible unpriced items as loading while queued.
+        foreach (var name in visibleSet)
+            SetPriceLoadingState(name, isLoading: true, onlyIfUnpriced: true);
+
+        if (visibleSet.Count > 0)
+            _pricingService.UpdateScope(VisibleScopeId, visibleSet, MarketPricePriority.Visible, (int)_appId);
+        else
+            _pricingService.CancelScope(VisibleScopeId);
+
+        if (prefetchNames is { Count: > 0 })
+        {
+            var prefetchList = prefetchNames
+                .Where(n => !string.IsNullOrWhiteSpace(n) && !visibleSet.Contains(n))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (prefetchList.Count > 0)
+                _pricingService.UpdateScope(PrefetchScopeId, prefetchList, MarketPricePriority.Prefetch, (int)_appId);
+            else
+                _pricingService.CancelScope(PrefetchScopeId);
+        }
+        else
+        {
+            _pricingService.CancelScope(PrefetchScopeId);
+        }
+    }
+
+    public void CancelViewportPricing()
+    {
+        foreach (var prev in _activeVisibleMhns)
+            SetPriceLoadingState(prev, isLoading: false);
+        _activeVisibleMhns.Clear();
+
+        CancelHoverPrice();
+        _pricingService.CancelScope(VisibleScopeId);
+        _pricingService.CancelScope(PrefetchScopeId);
+    }
+
+    public void RequestHoverPrice(InventoryItemViewModel item)
+    {
+        if (_disposed || !item.CanFetchPrice || string.IsNullOrEmpty(item.MarketHashName))
+            return;
+
+        CancelAndDisposeCts(ref _hoverPriceCts);
+        var cts = new CancellationTokenSource();
+        _hoverPriceCts = cts;
+        _ = RequestHoverPriceCoreAsync(item.MarketHashName, cts);
+    }
+
+    public void CancelHoverPrice()
+    {
+        CancelAndDisposeCts(ref _hoverPriceCts);
+    }
+
+    private async Task RequestHoverPriceCoreAsync(string marketHashName, CancellationTokenSource cts)
+    {
+        try
+        {
+            // Short dwell debounce so sweeping pointer across rows doesn't burst Immediate fetches.
+            await Task.Delay(120, cts.Token);
+            if (_disposed || cts.IsCancellationRequested)
+                return;
+
+            SetPriceLoadingState(marketHashName, isLoading: true, onlyIfUnpriced: true);
+            var result = await _pricingService.RequestPriorityPriceAsync(
+                marketHashName, MarketPricePriority.Immediate, (int)_appId, forceRefresh: false, cts.Token);
+
+            if (_disposed || cts.IsCancellationRequested)
+                return;
+
+            if (result is not null)
+                ApplyPriceResult(result, immediateSummary: true);
+            else
+                SetPriceLoadingState(marketHashName, isLoading: false);
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_activeVisibleMhns.Contains(marketHashName))
+                SetPriceLoadingState(marketHashName, isLoading: false);
+        }
+        catch
+        {
+            SetPriceLoadingState(marketHashName, isLoading: false);
+        }
+    }
+
+    private void SetPriceLoadingState(string marketHashName, bool isLoading, bool onlyIfUnpriced = false)
+    {
         if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
         {
             foreach (var item in matchedItems)
             {
-                item.PriceUsd = price;
-                item.PriceUpdatedAt = updatedAt;
+                if (!item.CanFetchPrice) continue;
+                if (onlyIfUnpriced && (item.PriceUsd.HasValue || item.IsPriceUnavailable)) continue;
+                item.IsPriceLoading = isLoading;
             }
         }
 
         if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
         {
             foreach (var group in matchedGroups)
-                group.UpdatePrice(price);
+            {
+                if (!group.CanFetchPrice) continue;
+                if (onlyIfUnpriced && (group.UnitPriceUsd.HasValue || group.IsPriceUnavailable)) continue;
+                group.IsPriceLoading = isLoading;
+            }
         }
+    }
+
+    private void ApplyPriceResult(PriceResult result, bool immediateSummary = true)
+    {
+        if (PropagatePriceResult(result))
+        {
+            if (immediateSummary)
+                UpdateSummary();
+            else
+                ScheduleSummaryUpdate();
+        }
+    }
+
+    private bool PropagatePriceResult(PriceResult result)
+    {
+        var marketHashName = result.MarketHashName;
+        if (string.IsNullOrEmpty(marketHashName))
+            return false;
+
+        var summaryAffected = false;
+
+        if (result.PriceUSD is { } price)
+        {
+            if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
+            {
+                foreach (var item in matchedItems)
+                {
+                    item.PriceUsd = price;
+                    item.PriceUpdatedAt = result.UpdatedAt;
+                    item.IsPriceUnavailable = false;
+                    item.IsPriceLoading = false;
+                }
+                summaryAffected = true;
+            }
+
+            if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
+            {
+                foreach (var group in matchedGroups)
+                    group.UpdatePrice(price, result.UpdatedAt, isUnavailable: false);
+                summaryAffected = true;
+            }
+        }
+        else if (result.IsUnavailable)
+        {
+            if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
+            {
+                foreach (var item in matchedItems)
+                {
+                    if (!item.PriceUsd.HasValue)
+                        item.IsPriceUnavailable = true;
+                    item.IsPriceLoading = false;
+                }
+            }
+
+            if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
+            {
+                foreach (var group in matchedGroups)
+                {
+                    if (!group.UnitPriceUsd.HasValue)
+                        group.UpdatePrice(null, result.UpdatedAt, isUnavailable: true);
+                    else
+                        group.IsPriceLoading = false;
+                }
+            }
+        }
+        else
+        {
+            SetPriceLoadingState(marketHashName, isLoading: false);
+        }
+
+        return summaryAffected;
     }
 
     [RelayCommand]
@@ -335,7 +525,7 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
                 ? item.CustomName
                 : item.Name;
             var vm = new CasketDetailViewModel(casketLabel, item.CustomDescription, [], _navigation, _pricingService, LoadContentsAsync,
-                _gcFactory.GetItemDefinitionProvider(_appId), _settingsService, _appId);
+                _gcFactory.GetItemDefinitionProvider(_appId), _settingsService, _appId, casketId: item.Id);
 
             vm.OnTotalPriceChanged = total =>
             {
@@ -638,14 +828,17 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
 
 
-    private void ApplyPrices(IReadOnlyList<PriceResult> prices)
+    private void ApplyPrices(IEnumerable<PriceResult> prices)
     {
+        var anySummaryChange = false;
         foreach (var result in prices)
         {
-            if (result.PriceUSD is { } price)
-                PropagatePrice(result.MarketHashName, price, result.UpdatedAt);
+            if (PropagatePriceResult(result))
+                anySummaryChange = true;
         }
-        UpdateSummary();
+
+        if (anySummaryChange)
+            UpdateSummary();
     }
 
     private async Task LoadCachedPricesAsync(CancellationToken ct)
@@ -653,14 +846,55 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         var names = Items
             .Where(i => i.CanFetchPrice && !string.IsNullOrEmpty(i.MarketHashName))
             .Select(i => i.MarketHashName)
-            .Distinct()
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (names.Count == 0) return;
 
-        var cached = await _pricingService.LoadCachedPricesAsync(names, ct);
-        if (cached.Count > 0)
-            ApplyPrices(cached);
+        var cached = await _pricingService.GetCachedPricesAsync(names, (int)_appId, includeStale: true, ct);
+        if (_disposed || cached.Count == 0) return;
+
+        ApplyPrices(cached.Values);
+    }
+
+    private async Task LoadBulkPricesAsync(CancellationToken ct)
+    {
+        try
+        {
+            var names = Items
+                .Where(i => i.CanFetchPrice && !string.IsNullOrEmpty(i.MarketHashName))
+                .Select(i => i.MarketHashName)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (names.Count == 0) return;
+
+            var loaded = await _pricingService.EnsureBulkPricesLoadedAsync((int)_appId, names, ct);
+            if (_disposed || ct.IsCancellationRequested || loaded <= 0)
+                return;
+
+            var cached = await _pricingService.GetCachedPricesAsync(names, (int)_appId, includeStale: true, ct);
+            if (_disposed || ct.IsCancellationRequested || cached.Count == 0)
+                return;
+
+            void ApplyOnUi()
+            {
+                if (!_disposed)
+                    ApplyPrices(cached.Values);
+            }
+
+            if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
+                _uiContext.Post(_ => ApplyOnUi(), null);
+            else
+                ApplyOnUi();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+            // Bulk feed is optional; fail-safe to live lazy pricing
+        }
     }
 
     private void UpdateSummary()
@@ -706,13 +940,83 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
     private void OnSinglePriceFetched(PriceResult result)
     {
-        if (_disposed || result.PriceUSD is not { } price)
+        if (_disposed)
             return;
 
         if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => { if (!_disposed) ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt, immediateSummary: false); }, null);
+            _uiContext.Post(_ => { if (!_disposed) ApplyPriceResult(result, immediateSummary: false); }, null);
         else
-            ApplyPriceToAll(result.MarketHashName, price, result.UpdatedAt, immediateSummary: false);
+            ApplyPriceResult(result, immediateSummary: false);
+    }
+
+    private void OnRateLimitStateChanged(RateLimitStatus status)
+    {
+        if (_disposed)
+            return;
+
+        if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
+            _uiContext.Post(_ => { if (!_disposed) ApplyRateLimitStatus(status); }, null);
+        else
+            ApplyRateLimitStatus(status);
+    }
+
+    private void ApplyRateLimitStatus(RateLimitStatus status)
+    {
+        CancelAndDisposeCts(ref _rateLimitTimerCts);
+
+        if (!status.IsRateLimited)
+        {
+            IsRateLimited = false;
+            RateLimitBannerMessage = string.Empty;
+            return;
+        }
+
+        IsRateLimited = true;
+        RateLimitBannerMessage = FormatRateLimitMessage(status);
+
+        if (status.CooldownUntilUtc is { } untilUtc && untilUtc > DateTime.UtcNow && _uiContext is not null)
+        {
+            var cts = new CancellationTokenSource();
+            _rateLimitTimerCts = cts;
+            _ = RunRateLimitCountdownAsync(status, cts);
+        }
+    }
+
+    private async Task RunRateLimitCountdownAsync(RateLimitStatus status, CancellationTokenSource cts)
+    {
+        try
+        {
+            while (!_disposed && !cts.IsCancellationRequested && status.CooldownUntilUtc is { } untilUtc)
+            {
+                var remaining = untilUtc - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    IsRateLimited = false;
+                    RateLimitBannerMessage = string.Empty;
+                    return;
+                }
+
+                RateLimitBannerMessage = FormatRateLimitMessage(status);
+                await Task.Delay(1000, cts.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    internal static string FormatRateLimitMessage(RateLimitStatus status)
+    {
+        if (status.CooldownUntilUtc is { } untilUtc)
+        {
+            var seconds = (int)Math.Ceiling((untilUtc - DateTime.UtcNow).TotalSeconds);
+            if (seconds > 0)
+                return $"Steam Market rate limit reached — pausing requests for {seconds}s";
+        }
+
+        return string.IsNullOrWhiteSpace(status.Message)
+            ? "Steam Market rate limit reached — requests temporarily paused"
+            : status.Message;
     }
 
     public void Dispose()
@@ -720,11 +1024,17 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        CancelViewportPricing();
         _pricingService.OnProgressChanged -= OnPricingProgress;
         _pricingService.OnPriceFetched -= OnSinglePriceFetched;
+        _pricingService.OnRateLimitStateChanged -= OnRateLimitStateChanged;
         ShowCasketDialog = null;
 
+        try { _lifecycleCts.Cancel(); } catch { }
+        _lifecycleCts.Dispose();
         CancelAndDisposeCts(ref _pricingCts);
+        CancelAndDisposeCts(ref _hoverPriceCts);
+        CancelAndDisposeCts(ref _rateLimitTimerCts);
         CancelAndDisposeCts(ref _searchDebounceCts);
         CancelAndDisposeCts(ref _summaryThrottleCts);
     }

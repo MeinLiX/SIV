@@ -1,14 +1,27 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
-var runtimeDir = Path.Combine(AppContext.BaseDirectory, "runtime");
-var appExe = Path.Combine(runtimeDir, "SIV.App.exe");
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
-if (!File.Exists(appExe))
-    return;
+namespace SIV.Launcher;
 
-Process.Start(new ProcessStartInfo
+internal static class Program
 {
-    FileName = appExe,
-    WorkingDirectory = runtimeDir,
-    UseShellExecute = false
-});
+    static int Main()
+    {
+        var runtimeDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "runtime"));
+        var appExe = Path.GetFullPath(Path.Combine(runtimeDir, "SIV.App.exe"));
+
+        if (!File.Exists(appExe))
+            return 1;
+
+        var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = appExe,
+            WorkingDirectory = runtimeDir,
+            UseShellExecute = false
+        });
+
+        return process is not null ? 0 : 1;
+    }
+}

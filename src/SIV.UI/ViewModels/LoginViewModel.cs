@@ -82,15 +82,18 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
             switch (result.Type)
             {
                 case AuthResultType.Success:
+                    ClearSensitiveInputs();
                     StatusText = "Logged in successfully";
                     _onLoginSuccess();
                     break;
                 case AuthResultType.SteamGuardRequired:
                 case AuthResultType.MobileAuthRequired:
+                    TwoFactorCode = string.Empty;
                     IsTwoFactorRequired = true;
                     StatusText = result.Message;
                     break;
                 default:
+                    TwoFactorCode = string.Empty;
                     ErrorMessage = result.Message ?? "Login failed";
                     StatusText = null;
                     break;
@@ -98,10 +101,12 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         }
         catch (OperationCanceledException)
         {
+            TwoFactorCode = string.Empty;
             StatusText = "Operation cancelled";
         }
         catch (Exception ex)
         {
+            TwoFactorCode = string.Empty;
             ErrorMessage = ex.Message;
             StatusText = null;
         }
@@ -114,6 +119,7 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task LoginViaQrAsync(CancellationToken ct)
     {
+        ClearSensitiveInputs();
         ErrorMessage = null;
         ReplaceQrCts(ct);
         var linkedCt = _qrCts!.Token;
@@ -171,8 +177,15 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private void CancelLogin()
     {
+        ClearSensitiveInputs();
         CancelAndDisposeQrCts();
         _onCancel?.Invoke();
+    }
+
+    private void ClearSensitiveInputs()
+    {
+        Password = string.Empty;
+        TwoFactorCode = string.Empty;
     }
 
     private void ReplaceQrCts(CancellationToken ct)
@@ -192,6 +205,7 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
 
     public void Dispose()
     {
+        ClearSensitiveInputs();
         CancelAndDisposeQrCts();
     }
 

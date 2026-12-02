@@ -174,6 +174,7 @@ public partial class MainViewModel : ViewModelBase
     private async Task LogoutAsync()
     {
         await _auth.LogoutAsync();
+        LoggedOut?.Invoke();
         IsLoggedIn = false;
         SteamId = null;
         PlayerName = string.Empty;
@@ -212,6 +213,11 @@ public partial class MainViewModel : ViewModelBase
         _updateService.LaunchUpdater(_pendingUpdate);
         RequestAppExit?.Invoke();
     }
+
+    /// <summary>
+    /// The App layer subscribes to this to close secondary windows on logout.
+    /// </summary>
+    public event Action? LoggedOut;
 
     /// <summary>
     /// The App layer subscribes to this to handle process exit after launching the updater.

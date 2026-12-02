@@ -210,7 +210,9 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
         IsPricingRunning = true;
         ErrorMessage = null;
-        _pricingCts = new CancellationTokenSource();
+        CancelAndDisposeCts(ref _pricingCts);
+        var cts = new CancellationTokenSource();
+        _pricingCts = cts;
 
         try
         {
@@ -220,7 +222,7 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            await _pricingService.StartPriceFetchAsync(_appId, marketNames, _pricingCts.Token);
+            await _pricingService.StartPriceFetchAsync(_appId, marketNames, cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -233,15 +235,18 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         finally
         {
             IsPricingRunning = false;
-            _pricingCts?.Dispose();
-            _pricingCts = null;
+            if (ReferenceEquals(_pricingCts, cts))
+                _pricingCts = null;
+            try { cts.Dispose(); } catch { }
         }
     }
 
     [RelayCommand]
     private void CancelFetchPrices()
     {
-        _pricingCts?.Cancel();
+        var cts = _pricingCts;
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     [RelayCommand]
@@ -529,6 +534,7 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
 
             vm.OnTotalPriceChanged = total =>
             {
+                if (_disposed) return;
                 item.CasketTotalPriceUsd = total > 0 ? total : null;
                 foreach (var g in Groups.Where(g => g.IsCasketGroup && g.Items.Contains(item)))
                 {

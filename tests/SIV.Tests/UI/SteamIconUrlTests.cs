@@ -46,11 +46,30 @@ public class SteamIconUrlTests
         Assert.Equal(input.TrimEnd('/'), result);
     }
 
-    [Fact]
-    public void Normalize_NonSteamAbsoluteUrl_ReturnsTrimmedUrlUnchanged()
+    [Theory]
+    [InlineData("https://example.com/images/icon.png")]
+    [InlineData("http://community.fastly.steamstatic.com/economy/image/abc123/256x256")]
+    [InlineData("file:///C:/Windows/win.ini")]
+    [InlineData("https://steamstatic.com.evil.com/economy/image/abc123")]
+    [InlineData("https://user@community.fastly.steamstatic.com/economy/image/abc123")]
+    [InlineData("https://community.fastly.steamstatic.com:8443/economy/image/abc123")]
+    [InlineData("../../etc/passwd")]
+    [InlineData("abc?inject=1")]
+    [InlineData("abc\r\nHeader: bad")]
+    public void Normalize_UntrustedNonHttpsOrInjectionUrls_ReturnsEmpty(string input)
     {
-        var result = SteamIconUrl.Normalize("https://example.com/images/icon.png/", "256x256");
+        Assert.Equal(string.Empty, SteamIconUrl.Normalize(input, "256x256"));
+    }
 
-        Assert.Equal("https://example.com/images/icon.png", result);
+    [Theory]
+    [InlineData("https://avatars.steamstatic.com/abc_full.jpg", true)]
+    [InlineData("https://community.fastly.steamstatic.com/economy/image/abc", true)]
+    [InlineData("https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/730/icon.jpg", true)]
+    [InlineData("http://avatars.steamstatic.com/abc_full.jpg", false)]
+    [InlineData("https://evil.com/abc.jpg", false)]
+    [InlineData("https://.steamstatic.com/abc.jpg", false)]
+    public void IsAllowedSteamCdnUrl_EnforcesHttpsSteamCdnAllowlist(string url, bool expected)
+    {
+        Assert.Equal(expected, SteamIconUrl.IsAllowedSteamCdnUrl(url));
     }
 }

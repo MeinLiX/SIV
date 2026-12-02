@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media.Imaging;
 using SIV.App.Pages;
 using SIV.Application.Interfaces;
+using SIV.UI.Utilities;
 using SIV.UI.ViewModels;
 
 namespace SIV.App;
@@ -29,6 +30,7 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        CasketDetailWindow.CloseAll();
         App.Shutdown();
     }
 
@@ -39,6 +41,11 @@ public sealed partial class MainWindow : Window
         _viewModel.RequestAppExit += () =>
         {
             DispatcherQueue.TryEnqueue(App.Shutdown);
+        };
+
+        _viewModel.LoggedOut += () =>
+        {
+            DispatcherQueue.TryEnqueue(CasketDetailWindow.CloseAll);
         };
 
         _viewModel.PropertyChanged += (_, e) =>
@@ -110,7 +117,7 @@ public sealed partial class MainWindow : Window
                 if (!string.Equals(_lastAvatarUrl, avatarUrl, StringComparison.Ordinal))
                 {
                     _lastAvatarUrl = avatarUrl;
-                    if (!string.IsNullOrEmpty(avatarUrl))
+                    if (SteamIconUrl.IsAllowedSteamCdnUrl(avatarUrl))
                     {
                         try
                         {

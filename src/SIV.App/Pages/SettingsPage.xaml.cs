@@ -103,15 +103,92 @@ public sealed partial class SettingsPage : Page
     private void OpenGitHub_Click(object sender, RoutedEventArgs e)
     {
         var url = ViewModel?.GitHubUrl;
-        if (!string.IsNullOrEmpty(url))
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        if (!TryValidateGitHubRepoUrl(url, out var safeUrl))
+            return;
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+        }
+        catch
+        {
+        }
     }
 
     private void OpenDataFolder_Click(object sender, RoutedEventArgs e)
     {
         var appDataPath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV");
-        if (Directory.Exists(appDataPath))
-            Process.Start(new ProcessStartInfo(appDataPath) { UseShellExecute = true });
+        if (!Directory.Exists(appDataPath))
+            return;
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                UseShellExecute = false
+            };
+            startInfo.ArgumentList.Add(appDataPath);
+            Process.Start(startInfo);
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool TryValidateGitHubRepoUrl(string? rawUrl, out string normalizedUrl)
+    {
+        normalizedUrl = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawUrl))
+            return false;
+
+        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri))
+            return false;
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
+            || !uri.IsDefaultPort
+            || !string.IsNullOrEmpty(uri.UserInfo)
+            || !string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment))
+        {
+            return false;
+        }
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length != 2)
+            return false;
+
+        var owner = segments[0];
+        var repo = segments[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase)
+            ? segments[1][..^4]
+            : segments[1];
+
+        if (!IsSafeSegment(owner) || !IsSafeSegment(repo))
+            return false;
+
+        normalizedUrl = $"https://github.com/{owner}/{repo}";
+        return true;
+    }
+
+    private static bool IsSafeSegment(string segment)
+    {
+        if (string.IsNullOrEmpty(segment)
+            || segment.Length > 100
+            || segment is "." or ".."
+            || segment.Contains("..", StringComparison.Ordinal)
+            || !char.IsAsciiLetterOrDigit(segment[0]))
+        {
+            return false;
+        }
+
+        foreach (var c in segment)
+        {
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
+                return false;
+        }
+
+        return true;
     }
 }

@@ -40,6 +40,20 @@ public sealed partial class CasketDetailWindow : Window
         ContentFrame.Navigate(typeof(CasketContentPage), viewModel);
     }
 
+    public static void CloseAll()
+    {
+        foreach (var window in OpenWindows.ToArray())
+        {
+            try
+            {
+                window.Close();
+            }
+            catch
+            {
+            }
+        }
+    }
+
     private void CloseButton_Click(object sender, RoutedEventArgs e)
         => Close();
 

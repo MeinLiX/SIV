@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 using Windows.Graphics;
 using WinRT.Interop;
 
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace SIV.App;
 
 internal static class NativeWindowMethods
@@ -40,6 +42,8 @@ internal static class NativeWindowMethods
     internal static void SetMinWindowSize(Window window, int minWidth, int minHeight)
     {
         var hwnd = WindowNative.GetWindowHandle(window);
+        if (SubclassedWindows.ContainsKey(hwnd))
+            RemoveMinWindowSize(window);
 
         WndProcDelegate newProc = (hWnd, msg, wParam, lParam) =>
         {

@@ -354,8 +354,10 @@ public partial class CasketDetailViewModel : ViewModelBase, IDisposable
 
         IsPricingRunning = true;
         ErrorMessage = null;
-        _pricingCts = new CancellationTokenSource();
-        var ct = _pricingCts.Token;
+        CancelAndDisposeCts(ref _pricingCts);
+        var cts = new CancellationTokenSource();
+        _pricingCts = cts;
+        var ct = cts.Token;
 
         try
         {
@@ -432,14 +434,18 @@ public partial class CasketDetailViewModel : ViewModelBase, IDisposable
         finally
         {
             IsPricingRunning = false;
-            CancelAndDisposeCts(ref _pricingCts);
+            if (ReferenceEquals(_pricingCts, cts))
+                _pricingCts = null;
+            try { cts.Dispose(); } catch { }
         }
     }
 
     [RelayCommand]
     private void CancelFetchPrices()
     {
-        _pricingCts?.Cancel();
+        var cts = _pricingCts;
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
     }
 
     [RelayCommand]

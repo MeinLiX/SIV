@@ -32,7 +32,8 @@ public sealed class StringToImageSourceConverter : IValueConverter
             return existingNode.Value.Image;
         }
 
-        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var uri))
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var uri)
+            || !SteamIconUrl.IsAllowedSteamCdnUri(uri))
             return null;
 
         try
@@ -65,7 +66,8 @@ public sealed class StringToImageSourceConverter : IValueConverter
         if (trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
             && (trimmed.EndsWith("/256x256", StringComparison.OrdinalIgnoreCase)
                 || trimmed.EndsWith("/330x330", StringComparison.OrdinalIgnoreCase)
-                || trimmed.EndsWith("/720x420", StringComparison.OrdinalIgnoreCase)))
+                || trimmed.EndsWith("/720x420", StringComparison.OrdinalIgnoreCase))
+            && SteamIconUrl.IsAllowedSteamCdnUrl(trimmed))
         {
             return trimmed;
         }

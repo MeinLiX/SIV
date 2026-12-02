@@ -157,7 +157,10 @@ public sealed class SteamWebSession : IDisposable
     private void ExpireCookies()
     {
         foreach (Cookie cookie in _cookies.GetCookies(CommunityUri))
+        {
+            cookie.Value = string.Empty;
             cookie.Expired = true;
+        }
     }
 
     private void OnDisconnected(EResult _) => Clear();
@@ -193,6 +196,7 @@ public sealed class SteamWebSession : IDisposable
     {
         _connection.LoggedOff -= Clear;
         _connection.Disconnected -= OnDisconnected;
+        Clear();
         _http.Dispose();
         _refreshLock.Dispose();
     }

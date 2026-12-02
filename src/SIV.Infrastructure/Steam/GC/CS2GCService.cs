@@ -7,13 +7,14 @@ using SIV.Infrastructure.Protos;
 using SteamKit2;
 using SteamKit2.GC;
 using SteamKit2.Internal;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace SIV.Infrastructure.Steam.GC;
 
-public sealed class CS2GCService : IGCService, IDisposable
+public sealed partial class CS2GCService : IGCService, IDisposable
 {
     private const uint CS2GcHelloVersion = 2000202;
     private const uint EMsgGCClientHello = 4006;
@@ -344,9 +345,10 @@ public sealed class CS2GCService : IGCService, IDisposable
 
     private void SendGCHello()
     {
-        _logger.LogInformation("Sending CS2 GC hello");
+        var gcVersion = CS2ItemsGameSchema.GetCachedClientVersion(CS2GcHelloVersion);
+        _logger.LogInformation("Sending CS2 GC hello (Version={Version})", gcVersion);
         var hello = new ClientGCMsgProtobuf<GCMsgClientHello>(EMsgGCClientHello);
-        hello.Body.Version = CS2GcHelloVersion;
+        hello.Body.Version = gcVersion;
         _connection.GameCoordinator.Send(hello, CS2GameDefinition.CS2AppId);
 
         _logger.LogInformation("Sending CS2 matchmaking hello");
@@ -656,7 +658,7 @@ public sealed class CS2GCService : IGCService, IDisposable
         }
     }
 
-    private InventoryItem MapToInventoryItem(CSOEconItem proto)
+    internal InventoryItem MapToInventoryItem(CSOEconItem proto)
     {
         float paintWear = 0;
         int paintSeed = 0;
@@ -721,13 +723,21 @@ public sealed class CS2GCService : IGCService, IDisposable
                 case 321:
                     (keychain ??= new KeychainBuilder()).StickerId = ReadAttributeInt32(attr);
                     break;
+                case 322:
+                    keychain ??= new KeychainBuilder();
+                    if (keychain.KeychainId <= 0)
+                        keychain.KeychainId = ReadAttributeInt32(attr);
+                    break;
                 case 75:
+                case 312:
                     var tradableAfterSec = (long)(uint)ReadAttributeInt32(attr);
                     hadTradeLockAttribute = true;
                     if (tradableAfterSec > DateTimeOffset.UtcNow.ToUnixTimeSeconds())
                     {
                         isTemporaryTradeLock = true;
-                        tradeLockExpiresAt = DateTimeOffset.FromUnixTimeSeconds(tradableAfterSec);
+                        var expiresAt = DateTimeOffset.FromUnixTimeSeconds(tradableAfterSec);
+                        if (tradeLockExpiresAt is null || expiresAt > tradeLockExpiresAt.Value)
+                            tradeLockExpiresAt = expiresAt;
                     }
                     break;
                 case 232:
@@ -1088,18 +1098,17 @@ public sealed class CS2GCService : IGCService, IDisposable
                     var classid = asset.TryGetProperty("classid", out var c2) ? c2.GetString() : null;
                     var instanceid = asset.TryGetProperty("instanceid", out var i2) ? i2.GetString() ?? "0" : "0";
 
-                    if (assetIdStr is not null && ulong.TryParse(assetIdStr, out var assetId)
-                        && classid is not null
-                        && descMap.TryGetValue($"{classid}_{instanceid}", out var data))
+                    if (assetIdStr is not null && ulong.TryParse(assetIdStr, NumberStyles.None, CultureInfo.InvariantCulture, out var assetId))
                     {
-                        byAssetId[assetId] = data;
-                    }
+                        lastAssetId = assetId.ToString(CultureInfo.InvariantCulture);
 
-                    lastAssetId = assetIdStr;
+                        if (classid is not null && descMap.TryGetValue($"{classid}_{instanceid}", out var data))
+                            byAssetId[assetId] = data;
+                    }
                 }
             }
 
-            if (!root.TryGetProperty("more_items", out var more) || more.GetInt32() != 1)
+            if (!root.TryGetProperty("more_items", out var more) || more.GetInt32() != 1 || lastAssetId is null)
                 break;
 
             pageCount++;
@@ -1489,8 +1498,8 @@ public sealed class CS2GCService : IGCService, IDisposable
     {
         var defIndex = attr.DefIndex;
 
-        // Fast-path range check so non-sticker attributes never loop or allocate.
-        if (defIndex is >= 113 and <= 128)
+        // Fast-path range check across all 5 CS2 sticker slots (0..4) so non-sticker attributes never loop or allocate.
+        if (defIndex is >= 113 and <= 132)
         {
             var offset = (int)(defIndex - 113);
             var slot = offset / 4;
@@ -1504,7 +1513,7 @@ public sealed class CS2GCService : IGCService, IDisposable
                 case 3: target.Rotation = ReadAttributeFloat(attr); return true;
             }
         }
-        else if (defIndex is >= 278 and <= 285)
+        else if (defIndex is >= 278 and <= 287)
         {
             var offset = (int)(defIndex - 278);
             var slot = offset / 2;
@@ -1515,7 +1524,7 @@ public sealed class CS2GCService : IGCService, IDisposable
                 target.OffsetY = ReadAttributeFloat(attr);
             return true;
         }
-        else if (defIndex is >= 290 and <= 293)
+        else if (defIndex is >= 290 and <= 294)
         {
             var slot = (int)(defIndex - 290);
             var target = GetOrCreateStickerSlot(ref stickerSlots, slot);
@@ -1528,7 +1537,7 @@ public sealed class CS2GCService : IGCService, IDisposable
 
     private static StickerBuilder GetOrCreateStickerSlot(ref StickerBuilder[]? stickerSlots, int slot)
     {
-        stickerSlots ??= new StickerBuilder[4];
+        stickerSlots ??= new StickerBuilder[5];
         return stickerSlots[slot] ??= new StickerBuilder(slot);
     }
 
@@ -1786,9 +1795,25 @@ public sealed class CS2GCService : IGCService, IDisposable
         || paintIndex > 0
         || defIndex is (>= 1 and <= 64) or (>= 500 and <= 526);
 
-    private static readonly Regex StickerImgRegex = new(
-        """src="(?<url>https?://[^"]+)"\s*title="(?:Souvenir\s+)?(?<type>Sticker|Charm|Patch):\s*(?<name>[^"]+)""",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    [GeneratedRegex(
+        """src="(?<url>https://[^"]+)"\s*title="(?:Souvenir\s+)?(?<type>Sticker|Charm|Patch):\s*(?<name>[^"]+)""",
+        RegexOptions.IgnoreCase,
+        matchTimeoutMilliseconds: 200)]
+    private static partial Regex StickerImgRegex();
+
+    internal static bool IsAllowedSteamCdnUrl(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var host = uri.Host;
+        return host.Equals("steamstatic.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".steamstatic.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("steamcdn-a.akamaihd.net", StringComparison.OrdinalIgnoreCase);
+    }
 
     private void ExtractStickerIconsFromDescriptions(JsonElement descriptions)
     {
@@ -1813,17 +1838,25 @@ public sealed class CS2GCService : IGCService, IDisposable
                          || html.Contains("keychain_info", StringComparison.OrdinalIgnoreCase)))
                     continue;
 
-                foreach (Match match in StickerImgRegex.Matches(html))
+                try
                 {
-                    var iconUrl = match.Groups["url"].Value;
-                    var type = match.Groups["type"].Value;
-                    var name = match.Groups["name"].Value.Trim();
+                    foreach (Match match in StickerImgRegex().Matches(html))
+                    {
+                        var iconUrl = match.Groups["url"].Value;
+                        var type = match.Groups["type"].Value;
+                        var name = match.Groups["name"].Value.Trim();
 
-                    if (string.IsNullOrEmpty(iconUrl) || string.IsNullOrEmpty(name))
-                        continue;
+                        if (string.IsNullOrEmpty(iconUrl)
+                            || string.IsNullOrEmpty(name)
+                            || !IsAllowedSteamCdnUrl(iconUrl))
+                            continue;
 
-                    var mhn = $"{type} | {name}";
-                    iconCache.TryAdd(mhn, iconUrl);
+                        var mhn = $"{type} | {name}";
+                        iconCache.TryAdd(mhn, iconUrl);
+                    }
+                }
+                catch (RegexMatchTimeoutException)
+                {
                 }
             }
         }

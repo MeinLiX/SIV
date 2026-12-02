@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 
 namespace SIV.Infrastructure.Steam.GC;
@@ -34,6 +35,9 @@ internal sealed class CS2ItemsGameSchema
     private const string LocalizationFileName = "csgo_english.txt";
     private const string LocalizationUrl =
         "https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/refs/heads/master/game/csgo/pak01_dir/resource/csgo_english.txt";
+    private const string SteamInfFileName = "steam.inf";
+    private const string SteamInfUrl =
+        "https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/refs/heads/master/game/csgo/steam.inf";
 
     private static readonly TimeSpan LocalizationCacheMaxAge = TimeSpan.FromHours(24);
     private static readonly string CacheDir =
@@ -41,6 +45,7 @@ internal sealed class CS2ItemsGameSchema
 
     private static readonly HttpClient SharedHttp = CreateHttpClient();
     private static int _localizationRefreshInFlight;
+    private static int _steamInfRefreshInFlight;
 
     private static readonly HashSet<string> KnownUntradablePrefabNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -66,15 +71,19 @@ internal sealed class CS2ItemsGameSchema
         };
     }
 
-    public static CS2ItemsGameSchema Load(string path)
-        => Load(path, localizationPath: null, allowBackgroundRefresh: true);
+    public static CS2ItemsGameSchema Load(string path, Action<string>? onLocalizationDownloaded = null)
+        => Load(path, localizationPath: null, allowBackgroundRefresh: true, onLocalizationDownloaded);
 
-    internal static CS2ItemsGameSchema Load(string path, string? localizationPath, bool allowBackgroundRefresh)
+    internal static CS2ItemsGameSchema Load(
+        string path,
+        string? localizationPath,
+        bool allowBackgroundRefresh,
+        Action<string>? onLocalizationDownloaded = null)
     {
         var schema = new CS2ItemsGameSchema();
         ParseSinglePass(path, schema);
 
-        var resolvedLocPath = localizationPath ?? ResolveCachedLocalizationPath(allowBackgroundRefresh);
+        var resolvedLocPath = localizationPath ?? ResolveCachedLocalizationPath(allowBackgroundRefresh, onLocalizationDownloaded);
         if (resolvedLocPath is not null)
         {
             var localization = LoadLocalizationFromFile(resolvedLocPath);
@@ -88,9 +97,29 @@ internal sealed class CS2ItemsGameSchema
         return schema;
     }
 
+    private static StreamReader OpenSchemaReader(string path)
+    {
+        if (path.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+        {
+            var fs = File.OpenRead(path);
+            try
+            {
+                var gz = new GZipStream(fs, CompressionMode.Decompress);
+                return new StreamReader(gz);
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
+        }
+
+        return File.OpenText(path);
+    }
+
     private static void ParseSinglePass(string path, CS2ItemsGameSchema schema)
     {
-        using var reader = File.OpenText(path);
+        using var reader = OpenSchemaReader(path);
 
         var stack = new List<string>(8);
         string? pendingKey = null;
@@ -596,7 +625,7 @@ internal sealed class CS2ItemsGameSchema
         }
     }
 
-    private static string? ResolveCachedLocalizationPath(bool allowBackgroundRefresh)
+    private static string? ResolveCachedLocalizationPath(bool allowBackgroundRefresh, Action<string>? onLocalizationDownloaded)
     {
         var cachedPath = Path.Combine(CacheDir, LocalizationFileName);
         var hasValidCache = IsValidLocalizationFile(cachedPath);
@@ -604,15 +633,98 @@ internal sealed class CS2ItemsGameSchema
         if (hasValidCache)
         {
             if (allowBackgroundRefresh && (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachedPath)) >= LocalizationCacheMaxAge)
-                TriggerBackgroundLocalizationRefresh(cachedPath);
+                TriggerBackgroundLocalizationRefresh(cachedPath, onLocalizationDownloaded);
 
             return cachedPath;
         }
 
         if (allowBackgroundRefresh)
-            TriggerBackgroundLocalizationRefresh(cachedPath);
+            TriggerBackgroundLocalizationRefresh(cachedPath, onLocalizationDownloaded);
 
         return null;
+    }
+
+    internal static uint GetCachedClientVersion(uint fallbackVersion, bool allowBackgroundRefresh = true)
+    {
+        var cachedPath = Path.Combine(CacheDir, SteamInfFileName);
+        uint? parsed = TryReadClientVersion(cachedPath);
+
+        if (allowBackgroundRefresh)
+        {
+            var needsRefresh = parsed is null
+                || !File.Exists(cachedPath)
+                || (DateTime.UtcNow - File.GetLastWriteTimeUtc(cachedPath)) >= LocalizationCacheMaxAge;
+            if (needsRefresh)
+                TriggerBackgroundSteamInfRefresh(cachedPath);
+        }
+
+        return parsed ?? fallbackVersion;
+    }
+
+    internal static uint? TryReadClientVersion(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return null;
+
+            foreach (var line in File.ReadLines(path))
+            {
+                var span = line.AsSpan().Trim();
+                if (span.StartsWith("ClientVersion=", StringComparison.OrdinalIgnoreCase))
+                {
+                    var valueSpan = span["ClientVersion=".Length..].Trim();
+                    if (uint.TryParse(valueSpan, out var version) && version > 0)
+                        return version;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static void TriggerBackgroundSteamInfRefresh(string cachedPath)
+    {
+        if (Interlocked.CompareExchange(ref _steamInfRefreshInFlight, 1, 0) != 0)
+            return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                Directory.CreateDirectory(CacheDir);
+                using var response = await SharedHttp.GetAsync(SteamInfUrl, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    return;
+
+                var data = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(data)
+                    || data.Length > 16_384
+                    || !data.Contains("ClientVersion=", StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                var tempPath = $"{cachedPath}.{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    await File.WriteAllTextAsync(tempPath, data).ConfigureAwait(false);
+                    File.Move(tempPath, cachedPath, overwrite: true);
+                }
+                catch
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _steamInfRefreshInFlight, 0);
+            }
+        });
     }
 
     private static bool IsValidLocalizationFile(string path)
@@ -632,7 +744,7 @@ internal sealed class CS2ItemsGameSchema
         }
     }
 
-    private static void TriggerBackgroundLocalizationRefresh(string cachedPath)
+    private static void TriggerBackgroundLocalizationRefresh(string cachedPath, Action<string>? onLocalizationDownloaded)
     {
         if (Interlocked.CompareExchange(ref _localizationRefreshInFlight, 1, 0) != 0)
             return;
@@ -641,7 +753,9 @@ internal sealed class CS2ItemsGameSchema
         {
             try
             {
-                await RefreshLocalizationCacheAsync(cachedPath, CancellationToken.None).ConfigureAwait(false);
+                var updated = await RefreshLocalizationCacheAsync(cachedPath, CancellationToken.None).ConfigureAwait(false);
+                if (updated && onLocalizationDownloaded is not null)
+                    onLocalizationDownloaded(cachedPath);
             }
             catch
             {
@@ -653,18 +767,19 @@ internal sealed class CS2ItemsGameSchema
         });
     }
 
-    private static async Task RefreshLocalizationCacheAsync(string cachedPath, CancellationToken ct)
+    private static async Task<bool> RefreshLocalizationCacheAsync(string cachedPath, CancellationToken ct)
     {
         Directory.CreateDirectory(CacheDir);
         var data = await SharedHttp.GetStringAsync(LocalizationUrl, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(data) || data.AsSpan().TrimStart().StartsWith("<", StringComparison.Ordinal))
-            return;
+            return false;
 
         var tempPath = $"{cachedPath}.{Guid.NewGuid():N}.tmp";
         try
         {
             await File.WriteAllTextAsync(tempPath, data, ct).ConfigureAwait(false);
             File.Move(tempPath, cachedPath, overwrite: true);
+            return true;
         }
         catch
         {
@@ -676,6 +791,7 @@ internal sealed class CS2ItemsGameSchema
             catch
             {
             }
+            return false;
         }
     }
 

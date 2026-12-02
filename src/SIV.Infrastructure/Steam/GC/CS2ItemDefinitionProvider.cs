@@ -8,12 +8,13 @@ namespace SIV.Infrastructure.Steam.GC;
 public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
 {
     public uint AppId => CS2GameDefinition.CS2AppId;
-    private readonly Lazy<CS2ItemsGameSchema> _schema;
-    private readonly Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>> _containerDropMap;
-    private readonly Lazy<Dictionary<string, List<ItemOriginInfo>>> _originMap;
-    private readonly Lazy<Dictionary<string, int>> _paintIdsByInternalName;
+    private volatile Lazy<CS2ItemsGameSchema> _schema;
+    private volatile Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>> _containerDropMap;
+    private volatile Lazy<Dictionary<string, List<ItemOriginInfo>>> _originMap;
+    private volatile Lazy<Dictionary<string, int>> _paintIdsByInternalName;
     private readonly ConcurrentDictionary<string, string> _iconHashCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<uint, IReadOnlyList<PaintKitInfo>> _weaponPaintKitsCache = new();
+    private string? _resolvedSchemaPath;
 
     private static readonly Dictionary<int, string> RarityColorKeys = new()
     {
@@ -57,6 +58,8 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         [10] = "#8650AC",  // completed
         [11] = "#8650AC",  // haunted
         [12] = "#FFD700",  // tournament
+        [13] = "#FFD7AA",  // highlight
+        [14] = "#B43232",  // volatile
     };
 
     private static readonly Dictionary<uint, string> WeaponNames = new()
@@ -204,22 +207,33 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     public CS2ItemDefinitionProvider(ILogger<CS2ItemDefinitionProvider> logger)
     {
         _schema = new Lazy<CS2ItemsGameSchema>(() => LoadSchema(logger), LazyThreadSafetyMode.ExecutionAndPublication);
-        _originMap = new Lazy<Dictionary<string, List<ItemOriginInfo>>>(() => BuildOriginMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
-        _containerDropMap = new Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>>(() => BuildContainerDropMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
-        _paintIdsByInternalName = new Lazy<Dictionary<string, int>>(
-            () => _schema.Value.PaintKitInternalNames.ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase),
-            LazyThreadSafetyMode.ExecutionAndPublication);
+        _originMap = CreateOriginMapLazy();
+        _containerDropMap = CreateContainerDropMapLazy();
+        _paintIdsByInternalName = CreatePaintIdsByInternalNameLazy();
     }
 
     internal CS2ItemDefinitionProvider(CS2ItemsGameSchema schema)
     {
         _schema = new Lazy<CS2ItemsGameSchema>(() => schema, LazyThreadSafetyMode.ExecutionAndPublication);
-        _originMap = new Lazy<Dictionary<string, List<ItemOriginInfo>>>(() => BuildOriginMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
-        _containerDropMap = new Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>>(() => BuildContainerDropMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
-        _paintIdsByInternalName = new Lazy<Dictionary<string, int>>(
-            () => _schema.Value.PaintKitInternalNames.ToDictionary(static kvp => kvp.Value, static kvp => kvp.Key, StringComparer.OrdinalIgnoreCase),
-            LazyThreadSafetyMode.ExecutionAndPublication);
+        _originMap = CreateOriginMapLazy();
+        _containerDropMap = CreateContainerDropMapLazy();
+        _paintIdsByInternalName = CreatePaintIdsByInternalNameLazy();
     }
+
+    private Lazy<Dictionary<string, List<ItemOriginInfo>>> CreateOriginMapLazy() =>
+        new(() => BuildOriginMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private Lazy<Dictionary<int, IReadOnlyList<ContainerDropInfo>>> CreateContainerDropMapLazy() =>
+        new(() => BuildContainerDropMap(_schema.Value), LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private Lazy<Dictionary<string, int>> CreatePaintIdsByInternalNameLazy() =>
+        new(() =>
+        {
+            var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (id, internalName) in _schema.Value.PaintKitInternalNames)
+                map.TryAdd(internalName, id);
+            return map;
+        }, LazyThreadSafetyMode.ExecutionAndPublication);
 
     public string? GetItemName(uint defIndex)
     {
@@ -965,18 +979,41 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         return result.OrderBy(p => p.Name).ToList();
     }
 
-    private static CS2ItemsGameSchema LoadSchema(ILogger<CS2ItemDefinitionProvider> logger)
+    private CS2ItemsGameSchema LoadSchema(ILogger<CS2ItemDefinitionProvider> logger)
     {
         var path = ResolveItemsGamePath();
         if (path is null)
         {
-            logger.LogWarning("CS2 items_game.txt was not found. Paint, sticker, and keychain names will use fallbacks.");
+            logger.LogWarning("CS2 items_game.txt(.gz) was not found. Paint, sticker, and keychain names will use fallbacks.");
             return new CS2ItemsGameSchema();
         }
 
+        _resolvedSchemaPath = path;
         logger.LogInformation("Loading CS2 schema from {Path}", path);
 
-        return CS2ItemsGameSchema.Load(path);
+        return CS2ItemsGameSchema.Load(path, locPath => ReloadWithLocalization(locPath, logger));
+    }
+
+    internal void ReloadWithLocalization(string localizationPath, ILogger? logger = null)
+    {
+        var path = _resolvedSchemaPath;
+        if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            return;
+
+        try
+        {
+            var refreshed = CS2ItemsGameSchema.Load(path, localizationPath, allowBackgroundRefresh: false);
+            _schema = new Lazy<CS2ItemsGameSchema>(() => refreshed, LazyThreadSafetyMode.PublicationOnly);
+            _originMap = CreateOriginMapLazy();
+            _containerDropMap = CreateContainerDropMapLazy();
+            _paintIdsByInternalName = CreatePaintIdsByInternalNameLazy();
+            _weaponPaintKitsCache.Clear();
+            logger?.LogInformation("Reloaded CS2 schema with refreshed localization from {LocPath}", localizationPath);
+        }
+        catch (Exception ex)
+        {
+            logger?.LogDebug(ex, "Failed to reload CS2 schema with refreshed localization");
+        }
     }
 
     private static string? ResolveItemsGamePath()
@@ -992,11 +1029,13 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
             var current = new DirectoryInfo(root);
             while (current is not null)
             {
+                var compressedCandidate = Path.Combine(current.FullName, "dump", "cs2", "items_game.txt.gz");
+                if (File.Exists(compressedCandidate))
+                    return compressedCandidate;
+
                 var candidate = Path.Combine(current.FullName, "dump", "cs2", "items_game.txt");
                 if (File.Exists(candidate))
-                {
                     return candidate;
-                }
 
                 current = current.Parent;
             }

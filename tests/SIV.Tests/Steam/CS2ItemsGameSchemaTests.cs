@@ -1,5 +1,8 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using SIV.Infrastructure.Protos;
+using SIV.Infrastructure.Steam;
 using SIV.Infrastructure.Steam.GC;
+using System.IO.Compression;
 using System.Reflection;
 using Xunit;
 
@@ -184,11 +187,21 @@ public class CS2ItemsGameSchemaTests : IDisposable
         var loadMethod = schemaType!.GetMethod(
             "Load",
             BindingFlags.Static | BindingFlags.NonPublic,
-            [typeof(string), typeof(string), typeof(bool)]);
+            [typeof(string), typeof(string), typeof(bool), typeof(Action<string>)]);
         Assert.NotNull(loadMethod);
 
-        var schema = loadMethod!.Invoke(null, [itemsGamePath, locPath, false]);
+        var schema = loadMethod!.Invoke(null, [itemsGamePath, locPath, false, null]);
         Assert.NotNull(schema);
+
+        // Also verify transparent .gz decompression yields identical results
+        var gzPath = itemsGamePath + ".gz";
+        using (var src = File.OpenRead(itemsGamePath))
+        using (var dst = File.Create(gzPath))
+        using (var gz = new GZipStream(dst, CompressionLevel.SmallestSize))
+            src.CopyTo(gz);
+
+        var gzSchema = loadMethod.Invoke(null, [gzPath, locPath, false, null]);
+        Assert.NotNull(gzSchema);
 
         var providerCtor = typeof(CS2ItemDefinitionProvider).GetConstructor(
             BindingFlags.Instance | BindingFlags.NonPublic,
@@ -196,14 +209,19 @@ public class CS2ItemsGameSchemaTests : IDisposable
         Assert.NotNull(providerCtor);
 
         var provider = (CS2ItemDefinitionProvider)providerCtor!.Invoke([schema]);
+        var gzProvider = (CS2ItemDefinitionProvider)providerCtor.Invoke([gzSchema]);
 
-        // Verify localized names & market hash names
+        // Verify localized names & market hash names (both plain and .gz)
         Assert.Equal("Redline", provider.GetPaintKitName(282));
+        Assert.Equal("Redline", gzProvider.GetPaintKitName(282));
         Assert.Equal("Cool Sticker", provider.GetStickerKitName(50));
+        Assert.Equal("Cool Sticker", gzProvider.GetStickerKitName(50));
         Assert.Equal("Lil' Ava", provider.GetKeychainName(10));
         Assert.Equal("Test Case", provider.GetItemName(4001));
         Assert.Equal("#CF6A32", provider.GetQualityColor(9));
         Assert.Equal("#FFD700", provider.GetQualityColor(12));
+        Assert.Equal("#FFD7AA", provider.GetQualityColor(13));
+        Assert.Equal("#B43232", provider.GetQualityColor(14));
         Assert.Equal("#eb4b4b", provider.GetRarityColor(6));
 
         // Verify inherited prefab and direct cannot-trade items are marked non-marketable
@@ -247,5 +265,65 @@ public class CS2ItemsGameSchemaTests : IDisposable
 
         await Task.WhenAll(tasks);
         Assert.NotNull(provider.GetItemIconPath(7, 0));
+    }
+
+    [Fact]
+    public void MapToInventoryItem_Parses5thStickerSlotTradeProtection312AndDisplayCaseCharm322()
+    {
+        using var conn = new SteamConnectionService();
+        using var webSession = new SteamWebSession(conn, NullLogger<SteamWebSession>.Instance);
+        using var gc = new CS2GCService(conn, webSession, NullLogger<CS2GCService>.Instance);
+
+        var future75 = (uint)DateTimeOffset.UtcNow.AddDays(3).ToUnixTimeSeconds();
+        var future312 = (uint)DateTimeOffset.UtcNow.AddDays(7).ToUnixTimeSeconds();
+
+        static CSOEconItemAttribute IntAttr(uint def, int value) =>
+            new() { DefIndex = def, ValueBytes = BitConverter.GetBytes((uint)value) };
+        static CSOEconItemAttribute FloatAttr(uint def, float value) =>
+            new() { DefIndex = def, ValueBytes = BitConverter.GetBytes(value) };
+
+        var proto = new CSOEconItem
+        {
+            Id = 55555,
+            DefIndex = 7, // AK-47
+            Quality = 4,
+            Rarity = 5,
+            Attribute =
+            [
+                FloatAttr(6, 282f),          // PaintIndex
+                FloatAttr(8, 0.12f),         // PaintWear
+                IntAttr(113, 101),           // Slot 0 sticker id
+                IntAttr(129, 505),           // Slot 4 (5th) sticker id
+                FloatAttr(130, 0.25f),       // Slot 4 wear
+                FloatAttr(131, 1.1f),        // Slot 4 scale
+                FloatAttr(132, 45f),         // Slot 4 rotation
+                FloatAttr(286, 0.1f),        // Slot 4 offset x
+                FloatAttr(287, -0.2f),       // Slot 4 offset y
+                IntAttr(294, 1),             // Slot 4 schema
+                IntAttr(322, 42),            // Display case charm id fallback
+                IntAttr(75, (int)future75),  // Normal trade lock (3 days)
+                IntAttr(312, (int)future312) // July 2025 Trade Protection (7 days)
+            ]
+        };
+
+        var mapMethod = typeof(CS2GCService).GetMethod("MapToInventoryItem", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(mapMethod);
+
+        var mapped = (SIV.Domain.Entities.InventoryItem)mapMethod!.Invoke(gc, [proto])!;
+
+        Assert.Equal(2, mapped.Stickers.Count);
+        var fifth = mapped.Stickers.First(s => s.Slot == 4);
+        Assert.Equal(505, fifth.StickerId);
+        Assert.Equal(0.25f, fifth.Wear, 3);
+        Assert.Equal(1.1f, fifth.Scale, 3);
+        Assert.Equal(45f, fifth.Rotation, 3);
+        Assert.Equal(0.1f, fifth.OffsetX, 3);
+        Assert.Equal(-0.2f, fifth.OffsetY, 3);
+
+        Assert.NotNull(mapped.Keychain);
+        Assert.Equal(42, mapped.Keychain!.KeychainId);
+
+        Assert.True(mapped.IsTemporaryTradeLock);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(future312), mapped.TradeLockExpiresAt);
     }
 }

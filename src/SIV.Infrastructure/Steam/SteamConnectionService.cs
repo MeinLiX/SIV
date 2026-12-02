@@ -37,9 +37,9 @@ public sealed class SteamConnectionService : IDisposable
     {
         _client = new SteamClient();
         _callbackManager = new CallbackManager(_client);
-        _steamUser = _client.GetHandler<SteamUser>()!;
-        _steamFriends = _client.GetHandler<SteamFriends>()!;
-        _gameCoordinator = _client.GetHandler<SteamGameCoordinator>()!;
+        _steamUser = _client.GetRequiredHandler<SteamUser>();
+        _steamFriends = _client.GetRequiredHandler<SteamFriends>();
+        _gameCoordinator = _client.GetRequiredHandler<SteamGameCoordinator>();
 
         _callbackManager.Subscribe<SteamClient.ConnectedCallback>(OnConnected);
         _callbackManager.Subscribe<SteamClient.DisconnectedCallback>(OnDisconnected);
@@ -93,10 +93,11 @@ public sealed class SteamConnectionService : IDisposable
 
         _client.Disconnect();
 
-        if (IsConnected || IsLoggedIn)
+        if (IsConnected || IsLoggedIn || SteamId is not null)
         {
             IsConnected = false;
             IsLoggedIn = false;
+            SteamId = null;
             IsPlayingBlocked = false;
             BlockingAppId = null;
             PersonaName = null;
@@ -132,10 +133,11 @@ public sealed class SteamConnectionService : IDisposable
 
     private void OnDisconnected(SteamClient.DisconnectedCallback cb)
     {
-        if (!IsConnected && !IsLoggedIn) return;
+        if (!IsConnected && !IsLoggedIn && SteamId is null) return;
 
         IsConnected = false;
         IsLoggedIn = false;
+        SteamId = null;
         IsPlayingBlocked = false;
         BlockingAppId = null;
         PersonaName = null;

@@ -74,9 +74,13 @@ public sealed class AuthService : IAuthService, IDisposable
                 _ => new AuthResult(AuthResultType.Failed, logonResult.Result.ToString())
             };
         }
+        catch (OperationCanceledException)
+        {
+            return new AuthResult(AuthResultType.Failed, "Login cancelled");
+        }
         catch (AuthenticationException ex)
         {
-            _logger.LogError(ex, "Authentication failed for {Username}", username);
+            _logger.LogError(ex, "Steam credential authentication failed");
             return new AuthResult(AuthResultType.Failed, ex.Message);
         }
     }
@@ -124,7 +128,7 @@ public sealed class AuthService : IAuthService, IDisposable
 
             return new AuthResult(AuthResultType.Failed, logonResult.Result.ToString());
         }
-        catch (TaskCanceledException)
+        catch (OperationCanceledException)
         {
             return new AuthResult(AuthResultType.Failed, "QR login cancelled");
         }

@@ -10,6 +10,7 @@ namespace SIV.Infrastructure.Pricing;
 
 public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
 {
+    private const long MaxPriceOverviewResponseBytes = 256 * 1024;
     private const string UserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0";
 
@@ -87,7 +88,7 @@ public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
             };
             req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
 
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct)
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
                 .ConfigureAwait(false);
 
             if (resp.StatusCode == HttpStatusCode.TooManyRequests)
@@ -102,7 +103,8 @@ public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
                     HttpStatusCode.TooManyRequests);
             }
 
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var body = await BoundedHttpReader.ReadStringAsync(resp.Content, MaxPriceOverviewResponseBytes, ct)
+                .ConfigureAwait(false);
 
             // Steam returns HTTP 500 with {"success":false} when an item does not exist on the market.
             if (resp.StatusCode == HttpStatusCode.InternalServerError && !IsHtml(body) && TryParseJsonFailure(body))

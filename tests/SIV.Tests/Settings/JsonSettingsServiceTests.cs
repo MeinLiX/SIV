@@ -92,4 +92,23 @@ public class JsonSettingsServiceTests : IDisposable
         Assert.Equal(2500, svc.PriceRequestDelayMs);
         Assert.True(File.Exists(path + ".corrupt"));
     }
+
+    [Theory]
+    [InlineData("file:///C:/Windows/System32/calc.exe")]
+    [InlineData("http://github.com/MeinLiX/SIV")]
+    [InlineData("https://evil.com/MeinLiX/SIV")]
+    [InlineData("https://github.com/MeinLiX/SIV/extra")]
+    public async Task SaveAndLoad_TamperedUpdateRepoUrl_RevertsToDefault(string tamperedUrl)
+    {
+        var path = Path.Combine(_tempDir, "settings.json");
+        await File.WriteAllTextAsync(path, $$"""{ "UpdateRepoUrl": "{{tamperedUrl}}" }""");
+
+        using var reader = new JsonSettingsService(_tempDir);
+        reader.Load();
+        Assert.Equal(JsonSettingsService.DefaultUpdateRepoUrl, reader.UpdateRepoUrl);
+
+        reader.UpdateRepoUrl = tamperedUrl;
+        await reader.SaveAsync();
+        Assert.Equal(JsonSettingsService.DefaultUpdateRepoUrl, reader.UpdateRepoUrl);
+    }
 }

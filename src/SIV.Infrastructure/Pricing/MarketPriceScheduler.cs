@@ -75,12 +75,12 @@ public sealed class MarketPriceScheduler : IDisposable
     private long _sequenceCounter;
 
     private readonly Channel<Price> _writeChannel = Channel.CreateUnbounded<Price>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly Task _writeFlusherTask;
     private readonly object _workerStartLock = new();
     private List<Task>? _workerTasks;
-    private volatile bool _disposed;
+    private int _disposed;
 
     public event Action<PriceResult>? OnPriceResolved;
 
@@ -267,7 +267,7 @@ public sealed class MarketPriceScheduler : IDisposable
         MarketPricePriority priority,
         int appId = CsgoTraderPriceFeed.Cs2AppId)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(scopeId))
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(scopeId))
             return;
 
         var newSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -389,7 +389,7 @@ public sealed class MarketPriceScheduler : IDisposable
         bool skipCacheCheck,
         CancellationToken ct)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(marketHashName))
+        if (Volatile.Read(ref _disposed) != 0 || string.IsNullOrWhiteSpace(marketHashName))
             return null;
 
         ct.ThrowIfCancellationRequested();
@@ -839,7 +839,7 @@ public sealed class MarketPriceScheduler : IDisposable
 
     private void TrySignalWork()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
             return;
 
         try
@@ -854,10 +854,8 @@ public sealed class MarketPriceScheduler : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-
-        _disposed = true;
         _writeChannel.Writer.TryComplete();
         _disposeCts.Cancel();
 

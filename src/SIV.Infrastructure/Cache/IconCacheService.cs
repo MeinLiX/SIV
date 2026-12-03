@@ -12,6 +12,7 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
 {
     private const int DownloadConcurrency = 6;
     private const long DefaultMaxCacheBytes = 256L * 1024 * 1024; // 256 MB
+    private const long MaxIconDownloadBytes = 5L * 1024 * 1024;    // 5 MB
     private const int DefaultMaxCacheFiles = 10_000;
     private const int EvictionCheckInterval = 100;
 
@@ -89,8 +90,7 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
     {
         if (!IsEnabled
             || Volatile.Read(ref _disposed) != 0
-            || string.IsNullOrEmpty(httpUrl)
-            || !httpUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            || !IsAllowedIconUrl(httpUrl))
             return null;
 
         if (_urlToPath.TryGetValue(httpUrl, out var cachedPath))
@@ -115,8 +115,7 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
     {
         if (!IsEnabled
             || Volatile.Read(ref _disposed) != 0
-            || string.IsNullOrEmpty(httpUrl)
-            || !httpUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+            || !IsAllowedIconUrl(httpUrl))
             return;
 
         if (_urlToPath.ContainsKey(httpUrl))
@@ -126,6 +125,49 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
             return;
 
         _channel.Writer.TryWrite(httpUrl);
+    }
+
+    internal static bool IsAllowedIconUrl(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            return false;
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        var host = uri.Host;
+        return host.Equals("steamstatic.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".steamstatic.com", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("steamcdn-a.akamaihd.net", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsValidImagePayload(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.Length < 4)
+            return false;
+
+        // PNG: 89 50 4E 47
+        if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+            return true;
+
+        // JPEG: FF D8 FF
+        if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+            return true;
+
+        // GIF87a / GIF89a
+        if (bytes.Length >= 6
+            && bytes[0] == (byte)'G' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F'
+            && bytes[3] == (byte)'8' && (bytes[4] == (byte)'7' || bytes[4] == (byte)'9') && bytes[5] == (byte)'a')
+            return true;
+
+        // WEBP: RIFF....WEBP
+        if (bytes.Length >= 12
+            && bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F'
+            && bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
+            return true;
+
+        return false;
     }
 
     private void InitializeCacheDirectory()
@@ -177,8 +219,15 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
                 string? tempPath = null;
                 try
                 {
-                    var bytes = await _http.GetByteArrayAsync(url, ct).ConfigureAwait(false);
-                    if (bytes.Length == 0)
+                    using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        _queued.TryRemove(url, out _);
+                        continue;
+                    }
+
+                    var bytes = await BoundedHttpReader.ReadBytesAsync(response.Content, MaxIconDownloadBytes, ct).ConfigureAwait(false);
+                    if (bytes.Length == 0 || !IsValidImagePayload(bytes))
                     {
                         _queued.TryRemove(url, out _);
                         continue;

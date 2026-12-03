@@ -29,6 +29,9 @@ public sealed partial class CS2GCService : IGCService, IDisposable
     private const uint EMsgSOSingleObject = 21;
     private const uint CasketContentsNotification = 1012;
     private const int MaxHelloRetries = 5;
+    private const long MaxWebApiInventoryPageBytes = 20L * 1024 * 1024;
+    private const long MaxWebApiCountBytes = 256 * 1024;
+    private const long MaxMarketIconResponseBytes = 1024 * 1024;
     private static readonly TimeSpan HelloRetryInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan GcRequestTimeout = TimeSpan.FromSeconds(90);
 
@@ -1028,7 +1031,8 @@ public sealed partial class CS2GCService : IGCService, IDisposable
             if (lastAssetId is not null)
                 url += $"&start_assetid={lastAssetId}";
 
-            var json = await http.GetStringAsync(url, ct).ConfigureAwait(false);
+            var json = await BoundedHttpReader.GetStringBoundedAsync(http, url, MaxWebApiInventoryPageBytes, ct)
+                .ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
@@ -1259,7 +1263,8 @@ public sealed partial class CS2GCService : IGCService, IDisposable
         {
             await _webSession.EnsureAuthenticatedAsync(ct).ConfigureAwait(false);
             var url = $"https://steamcommunity.com/inventory/{steamId64}/{CS2GameDefinition.CS2AppId}/2?l=english&count=1";
-            var json = await _webSession.Client.GetStringAsync(url, ct).ConfigureAwait(false);
+            var json = await BoundedHttpReader.GetStringBoundedAsync(_webSession.Client, url, MaxWebApiCountBytes, ct)
+                .ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("total_inventory_count", out var count))
                 return count.GetInt32();
@@ -1346,7 +1351,7 @@ public sealed partial class CS2GCService : IGCService, IDisposable
         request.Headers.TryAddWithoutValidation("Referer", listingUrl);
         request.Headers.TryAddWithoutValidation("X-Requested-With", "XMLHttpRequest");
 
-        using var response = await _webSession.Client.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await _webSession.Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
         {
             TimeSpan? retryAfter = response.Headers.RetryAfter?.Delta
@@ -1357,7 +1362,7 @@ public sealed partial class CS2GCService : IGCService, IDisposable
         if (!response.IsSuccessStatusCode)
             return (null, false);
 
-        var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        var json = await BoundedHttpReader.ReadStringAsync(response.Content, MaxMarketIconResponseBytes, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(json))
             return (null, false);
 

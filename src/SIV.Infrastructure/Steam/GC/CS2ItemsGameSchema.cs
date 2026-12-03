@@ -38,6 +38,8 @@ internal sealed class CS2ItemsGameSchema
     private const string SteamInfFileName = "steam.inf";
     private const string SteamInfUrl =
         "https://raw.githubusercontent.com/SteamDatabase/GameTracking-CS2/refs/heads/master/game/csgo/steam.inf";
+    private const long MaxLocalizationResponseBytes = 30L * 1024 * 1024;
+    private const long MaxSteamInfResponseBytes = 16 * 1024;
 
     private static readonly TimeSpan LocalizationCacheMaxAge = TimeSpan.FromHours(24);
     private static readonly string CacheDir =
@@ -700,9 +702,8 @@ internal sealed class CS2ItemsGameSchema
                 if (!response.IsSuccessStatusCode)
                     return;
 
-                var data = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var data = await BoundedHttpReader.ReadStringAsync(response.Content, MaxSteamInfResponseBytes).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(data)
-                    || data.Length > 16_384
                     || !data.Contains("ClientVersion=", StringComparison.OrdinalIgnoreCase))
                     return;
 
@@ -770,7 +771,8 @@ internal sealed class CS2ItemsGameSchema
     private static async Task<bool> RefreshLocalizationCacheAsync(string cachedPath, CancellationToken ct)
     {
         Directory.CreateDirectory(CacheDir);
-        var data = await SharedHttp.GetStringAsync(LocalizationUrl, ct).ConfigureAwait(false);
+        var data = await BoundedHttpReader.GetStringBoundedAsync(SharedHttp, LocalizationUrl, MaxLocalizationResponseBytes, ct)
+            .ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(data) || data.AsSpan().TrimStart().StartsWith("<", StringComparison.Ordinal))
             return false;
 

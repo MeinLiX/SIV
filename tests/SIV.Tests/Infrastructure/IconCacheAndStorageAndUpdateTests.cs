@@ -1,4 +1,3 @@
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.Logging.Abstractions;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
@@ -46,13 +45,18 @@ public class IconCacheAndStorageAndUpdateTests : IDisposable
         await File.WriteAllBytesAsync(staleTmp, [9, 9]);
 
         var downloadUrl = "https://community.fastly.steamstatic.com/economy/image/newicon/256x256";
+        var badMagicUrl = "https://community.fastly.steamstatic.com/economy/image/notanimage/256x256";
+        var evilHostUrl = "https://evil.com/economy/image/bad/256x256";
         var downloadCalls = 0;
-        var handler = new StubHttpHandler(_ =>
+        var handler = new StubHttpHandler(req =>
         {
             Interlocked.Increment(ref downloadCalls);
+            byte[] payload = req.RequestUri!.AbsoluteUri.Contains("notanimage", StringComparison.Ordinal)
+                ? Encoding.UTF8.GetBytes("<html>not an image</html>")
+                : [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new ByteArrayContent([10, 20, 30, 40])
+                Content = new ByteArrayContent(payload)
             };
         });
 
@@ -72,10 +76,16 @@ public class IconCacheAndStorageAndUpdateTests : IDisposable
         // Pre-existing file served from in-memory index
         Assert.Equal(prePath, cache.GetCachedPath(preCachedUrl));
 
-        // Cache miss -> queue (deduped) -> background atomic write
+        // Non-Steam host is ignored before hitting HTTP
+        cache.QueueForCaching(evilHostUrl);
+
+        // Cache miss -> queue (deduped) -> background atomic write (valid PNG magic bytes)
         Assert.Null(cache.GetCachedPath(downloadUrl));
         cache.QueueForCaching(downloadUrl);
         cache.QueueForCaching(downloadUrl); // duplicate should be ignored
+
+        // HTML payload from Steam CDN must be rejected by image magic-byte check
+        cache.QueueForCaching(badMagicUrl);
 
         string? downloadedPath = null;
         for (var i = 0; i < 40 && downloadedPath is null; i++)
@@ -86,7 +96,9 @@ public class IconCacheAndStorageAndUpdateTests : IDisposable
 
         Assert.NotNull(downloadedPath);
         Assert.True(File.Exists(downloadedPath));
-        Assert.Equal(1, downloadCalls);
+        Assert.Null(cache.GetCachedPath(badMagicUrl));
+        Assert.Null(cache.GetCachedPath(evilHostUrl));
+        Assert.True(downloadCalls <= 2); // evilHostUrl never hit HTTP; downloadUrl deduped
         Assert.Empty(Directory.GetFiles(cacheDir, "*.tmp"));
     }
 
@@ -121,21 +133,31 @@ public class IconCacheAndStorageAndUpdateTests : IDisposable
     }
 
     [Fact]
-    public async Task AccountSessionStorage_SavesRecoversCorruptJsonAndEvictsOldestOver5()
+    public async Task AccountSessionStorage_UsesDpapiCleansLegacyKeysRecoversCorruptJsonAndEvictsOldestOver5()
     {
-        var dp = new EphemeralDataProtectionProvider();
+        // Legacy plaintext DataProtection keys directory should be deleted automatically on startup
+        var legacyKeysDir = Path.Combine(_tempDir, "keys");
+        Directory.CreateDirectory(legacyKeysDir);
+        await File.WriteAllTextAsync(Path.Combine(legacyKeysDir, "key-old.xml"), "<key/>");
+
         var ctor = typeof(AccountSessionStorage).GetConstructor(
             BindingFlags.Instance | BindingFlags.NonPublic,
-            [typeof(IDataProtectionProvider), typeof(string)]);
+            [typeof(string)]);
         Assert.NotNull(ctor);
 
-        using var storage = (AccountSessionStorage)ctor!.Invoke([dp, _tempDir]);
+        using var storage = (AccountSessionStorage)ctor!.Invoke([_tempDir]);
+        Assert.False(Directory.Exists(legacyKeysDir));
+
+        // Legacy non-SIV2 DataProtection blobs must safely return null
+        var unprotect = typeof(AccountSessionStorage).GetMethod("UnprotectToken", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(unprotect);
+        Assert.Null(unprotect!.Invoke(null, [Encoding.UTF8.GetBytes("legacy-aspnet-dp-blob")]));
 
         // Corrupt manifest should recover cleanly as empty
         await File.WriteAllTextAsync(Path.Combine(_tempDir, "accounts.json"), "{ broken json");
         Assert.Empty(await storage.GetSavedAccountsAsync());
 
-        // Save 6 accounts -> oldest should be evicted
+        // Save 6 accounts -> oldest should be evicted, DPAPI roundtrip succeeds
         var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         for (var i = 1; i <= 6; i++)
         {

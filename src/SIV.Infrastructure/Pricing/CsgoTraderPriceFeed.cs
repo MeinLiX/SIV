@@ -14,6 +14,7 @@ public sealed class CsgoTraderPriceFeed : IDisposable
     public const string SourceName = "csgotrader_steam";
     public const int Cs2AppId = 730;
     public const string FeedUrl = "https://prices.csgotrader.app/latest/steam.json";
+    private const long MaxFeedResponseBytes = 50L * 1024 * 1024;
 
     private static readonly TimeSpan DefaultCacheTtl = TimeSpan.FromHours(6);
 
@@ -169,7 +170,7 @@ public sealed class CsgoTraderPriceFeed : IDisposable
             if (File.Exists(_cacheFilePath))
                 req.Headers.IfModifiedSince = new DateTimeOffset(File.GetLastWriteTimeUtc(_cacheFilePath), TimeSpan.Zero);
 
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseContentRead, ct)
+            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
                 .ConfigureAwait(false);
 
             if (resp.StatusCode == HttpStatusCode.NotModified && File.Exists(_cacheFilePath))
@@ -184,7 +185,8 @@ public sealed class CsgoTraderPriceFeed : IDisposable
                 return null;
             }
 
-            var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            var bytes = await BoundedHttpReader.ReadBytesAsync(resp.Content, MaxFeedResponseBytes, ct)
+                .ConfigureAwait(false);
             var parsed = ParseSteamJson(bytes);
             if (parsed.Count == 0)
                 return null;
@@ -223,19 +225,28 @@ public sealed class CsgoTraderPriceFeed : IDisposable
 
     private void TrySaveDiskCache(byte[] bytes)
     {
+        string? tmpPath = null;
         try
         {
             var dir = Path.GetDirectoryName(_cacheFilePath);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
-            var tmpPath = _cacheFilePath + ".tmp";
+            tmpPath = $"{_cacheFilePath}.{Guid.NewGuid():N}.tmp";
             File.WriteAllBytes(tmpPath, bytes);
             File.Move(tmpPath, _cacheFilePath, overwrite: true);
+            tmpPath = null;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Failed to persist CSGOTrader disk cache");
+        }
+        finally
+        {
+            if (tmpPath is not null)
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+            }
         }
     }
 

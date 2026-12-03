@@ -1,5 +1,3 @@
-using Microsoft.AspNetCore.DataProtection;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Serilog;
@@ -21,6 +19,8 @@ namespace SIV.App;
 
 public static class ServiceCollectionExtensions
 {
+    private const long LogFileSizeLimitBytes = 10_485_760;
+
     public static ServiceProvider ConfigureServices()
     {
         var services = new ServiceCollection();
@@ -37,12 +37,12 @@ public static class ServiceCollectionExtensions
             .MinimumLevel.Debug()
             .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
             .WriteTo.Debug(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
-            .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7)
+            .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7, fileSizeLimitBytes: LogFileSizeLimitBytes, rollOnFileSizeLimit: true)
             .CreateLogger();
 #else
         Log.Logger = new LoggerConfiguration()
             .MinimumLevel.Error()
-            .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7)
+            .WriteTo.File(logPath, rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7, fileSizeLimitBytes: LogFileSizeLimitBytes, rollOnFileSizeLimit: true)
             .CreateLogger();
 #endif
 
@@ -52,14 +52,9 @@ public static class ServiceCollectionExtensions
             builder.AddSerilog(dispose: true);
         });
 
-        var pragmaInterceptor = new SqlitePragmaInterceptor();
-        services.AddDbContextFactory<SivDbContext>(options =>
-            options.UseSqlite($"Data Source={dbPath}")
-                   .AddInterceptors(pragmaInterceptor));
-
-        services.AddDataProtection()
-            .SetApplicationName("SIV")
-            .PersistKeysToFileSystem(new DirectoryInfo(Path.Combine(appDataPath, "keys")));
+        var priceRepository = new PriceRepository($"Data Source={dbPath}");
+        priceRepository.Initialize();
+        services.AddSingleton<IPriceRepository>(priceRepository);
 
         services.AddSingleton<SteamConnectionService>();
         services.AddSingleton<SteamWebSession>();
@@ -71,7 +66,6 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IGCServiceFactory, GCServiceFactory>();
         services.AddSingleton<IInventoryService, InventoryService>();
 
-        services.AddSingleton<IPriceRepository, PriceRepository>();
         services.AddSingleton<ISteamMarketRateLimiter>(sp =>
             new AdaptiveRateLimiter(sp.GetRequiredService<ISettingsService>()));
         services.AddSingleton(sp =>
@@ -90,20 +84,13 @@ public static class ServiceCollectionExtensions
 
         services.AddSingleton<INavigationService, NavigationService>();
 
-        services.AddHttpClient<IUpdateService, GitHubUpdateService>();
+        services.AddSingleton<IUpdateService, GitHubUpdateService>();
 
         services.AddTransient<MainViewModel>();
 
         var provider = services.BuildServiceProvider();
 
         StringToImageSourceConverter.IconCache = provider.GetRequiredService<IIconCacheService>();
-
-        using (var scope = provider.CreateScope())
-        {
-            var dbFactory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<SivDbContext>>();
-            using var db = dbFactory.CreateDbContext();
-            SivDbContext.ConfigureDatabase(db);
-        }
 
         return provider;
     }

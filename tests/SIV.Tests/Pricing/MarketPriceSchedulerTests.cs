@@ -1,5 +1,4 @@
 using Microsoft.Data.Sqlite;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
@@ -16,31 +15,21 @@ namespace SIV.Tests.Pricing;
 
 public class MarketPriceSchedulerTests : IDisposable
 {
-    private readonly SqliteConnection _connection;
     private readonly PriceRepository _repo;
     private readonly string _tempDir;
 
     public MarketPriceSchedulerTests()
     {
-        _connection = new SqliteConnection("Data Source=:memory:");
-        _connection.Open();
-
-        var options = new DbContextOptionsBuilder<SivDbContext>()
-            .UseSqlite(_connection)
-            .Options;
-
-        var factory = new TestDbContextFactory(options);
-        using var db = factory.CreateDbContext();
-        SivDbContext.ConfigureDatabase(db);
-
-        _repo = new PriceRepository(factory);
         _tempDir = Path.Combine(Path.GetTempPath(), "siv-sched-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(_tempDir);
+
+        _repo = new PriceRepository(Path.Combine(_tempDir, "scheduler.db"));
+        _repo.Initialize();
     }
 
     public void Dispose()
     {
-        _connection.Dispose();
+        SqliteConnection.ClearAllPools();
         if (Directory.Exists(_tempDir))
             Directory.Delete(_tempDir, recursive: true);
     }
@@ -265,11 +254,6 @@ public class MarketPriceSchedulerTests : IDisposable
         Assert.Equal(3, summary.ItemsWithoutPrice);
     }
 
-    private sealed class TestDbContextFactory(DbContextOptions<SivDbContext> options) : IDbContextFactory<SivDbContext>
-    {
-        public SivDbContext CreateDbContext() => new(options);
-    }
-
     private sealed class FakePriceProvider(Func<string, CancellationToken, Task<PriceResult>> handler) : IPriceProvider
     {
         public string SourceName => "steam_market";
@@ -301,13 +285,6 @@ public class MarketPriceSchedulerTests : IDisposable
 
         public Task UpsertPriceAsync(Price price, CancellationToken ct = default) => inner.UpsertPriceAsync(price, ct);
         public Task UpsertPricesAsync(IReadOnlyList<Price> prices, CancellationToken ct = default) => inner.UpsertPricesAsync(prices, ct);
-        public Task<PriceFetchSession?> GetActiveSessionAsync(CancellationToken ct = default) => inner.GetActiveSessionAsync(ct);
-        public Task<PriceFetchSession> CreateSessionAsync(PriceFetchSession session, CancellationToken ct = default) => inner.CreateSessionAsync(session, ct);
-        public Task UpdateSessionAsync(PriceFetchSession session, CancellationToken ct = default) => inner.UpdateSessionAsync(session, ct);
-        public Task AddQueueItemsAsync(IEnumerable<PriceFetchQueueItem> items, CancellationToken ct = default) => inner.AddQueueItemsAsync(items, ct);
-        public Task<IReadOnlyList<PriceFetchQueueItem>> GetPendingQueueItemsAsync(int sessionId, int batchSize, CancellationToken ct = default) => inner.GetPendingQueueItemsAsync(sessionId, batchSize, ct);
-        public Task UpdateQueueItemAsync(PriceFetchQueueItem item, CancellationToken ct = default) => inner.UpdateQueueItemAsync(item, ct);
-        public Task<int> GetQueueCountByStatusAsync(int sessionId, FetchItemStatus status, CancellationToken ct = default) => inner.GetQueueCountByStatusAsync(sessionId, status, ct);
     }
 
     private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler

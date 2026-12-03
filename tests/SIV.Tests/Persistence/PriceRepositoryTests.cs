@@ -1,5 +1,4 @@
 using Microsoft.Data.Sqlite;
-using Microsoft.EntityFrameworkCore;
 using SIV.Domain.Entities;
 using SIV.Infrastructure.Persistence;
 using Xunit;
@@ -8,30 +7,25 @@ namespace SIV.Tests.Persistence;
 
 public class PriceRepositoryTests : IDisposable
 {
-    private readonly SqliteConnection _connection;
-    private readonly TestDbContextFactory _factory;
+    private readonly string _tempDir;
+    private readonly string _dbPath;
     private readonly PriceRepository _repository;
 
     public PriceRepositoryTests()
     {
-        _connection = new SqliteConnection("Data Source=:memory:");
-        _connection.Open();
+        _tempDir = Path.Combine(Path.GetTempPath(), "siv-price-repo-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+        _dbPath = Path.Combine(_tempDir, "prices.db");
 
-        var options = new DbContextOptionsBuilder<SivDbContext>()
-            .UseSqlite(_connection)
-            .AddInterceptors(new SqlitePragmaInterceptor())
-            .Options;
-
-        _factory = new TestDbContextFactory(options);
-        using var db = _factory.CreateDbContext();
-        SivDbContext.ConfigureDatabase(db);
-
-        _repository = new PriceRepository(_factory);
+        _repository = new PriceRepository(_dbPath);
+        _repository.Initialize();
     }
 
     public void Dispose()
     {
-        _connection.Dispose();
+        SqliteConnection.ClearAllPools();
+        if (Directory.Exists(_tempDir))
+            Directory.Delete(_tempDir, recursive: true);
     }
 
     [Fact]
@@ -141,68 +135,56 @@ public class PriceRepositoryTests : IDisposable
     }
 
     [Fact]
-    public async Task ConfigureDatabase_EnablesWalModeAndMigratesLegacyPricesTable()
+    public async Task Initialize_EnablesWalModeMigratesLegacyPricesTableAndReadsEfCoreTimestamps()
     {
-        var tempDir = Path.Combine(Path.GetTempPath(), "siv-tests-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(tempDir);
-        var dbPath = Path.Combine(tempDir, "legacy.db");
+        var legacyDbPath = Path.Combine(_tempDir, "legacy.db");
 
-        try
+        // Simulate a legacy EF Core SQLite database lacking RequestUrl and IsUnavailable columns
+        await using (var rawConn = new SqliteConnection($"Data Source={legacyDbPath}"))
         {
-            // Simulate a legacy database lacking RequestUrl and IsUnavailable columns
-            await using (var rawConn = new SqliteConnection($"Data Source={dbPath}"))
-            {
-                await rawConn.OpenAsync();
-                await using var create = rawConn.CreateCommand();
-                create.CommandText = """
-                    CREATE TABLE Prices (
-                        Id INTEGER NOT NULL CONSTRAINT PK_Prices PRIMARY KEY AUTOINCREMENT,
-                        MarketHashName TEXT NOT NULL,
-                        PriceUSD REAL NULL,
-                        Source TEXT NOT NULL,
-                        UpdatedAt TEXT NOT NULL
-                    );
-                    """;
-                await create.ExecuteNonQueryAsync();
-            }
-
-            var options = new DbContextOptionsBuilder<SivDbContext>()
-                .UseSqlite($"Data Source={dbPath}")
-                .AddInterceptors(new SqlitePragmaInterceptor())
-                .Options;
-
-            await using (var db = new SivDbContext(options))
-            {
-                SivDbContext.ConfigureDatabase(db);
-
-                var conn = db.Database.GetDbConnection();
-                await using var journalCmd = conn.CreateCommand();
-                journalCmd.CommandText = "PRAGMA journal_mode;";
-                var journalMode = (string?)await journalCmd.ExecuteScalarAsync();
-                Assert.Equal("wal", journalMode, ignoreCase: true);
-
-                var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                await using var colsCmd = conn.CreateCommand();
-                colsCmd.CommandText = "PRAGMA table_info(Prices);";
-                await using var reader = await colsCmd.ExecuteReaderAsync();
-                while (await reader.ReadAsync())
-                    columns.Add(reader.GetString(1));
-
-                Assert.Contains("RequestUrl", columns);
-                Assert.Contains("IsUnavailable", columns);
-            }
-
-            SqliteConnection.ClearAllPools();
+            await rawConn.OpenAsync();
+            await using var create = rawConn.CreateCommand();
+            create.CommandText = """
+                CREATE TABLE Prices (
+                    Id INTEGER NOT NULL CONSTRAINT PK_Prices PRIMARY KEY AUTOINCREMENT,
+                    MarketHashName TEXT NOT NULL,
+                    PriceUSD REAL NOT NULL,
+                    Source TEXT NOT NULL,
+                    UpdatedAt TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IX_Prices_MarketHashName ON Prices (MarketHashName);
+                INSERT INTO Prices (MarketHashName, PriceUSD, Source, UpdatedAt)
+                VALUES ('Legacy Case', 1.75, 'steam_market', '2026-01-15 08:30:00');
+                """;
+            await create.ExecuteNonQueryAsync();
         }
-        finally
+
+        var legacyRepo = new PriceRepository(legacyDbPath);
+        legacyRepo.Initialize();
+
+        await using (var checkConn = new SqliteConnection($"Data Source={legacyDbPath}"))
         {
-            if (Directory.Exists(tempDir))
-                Directory.Delete(tempDir, recursive: true);
-        }
-    }
+            await checkConn.OpenAsync();
+            await using var journalCmd = checkConn.CreateCommand();
+            journalCmd.CommandText = "PRAGMA journal_mode;";
+            var journalMode = (string?)await journalCmd.ExecuteScalarAsync();
+            Assert.Equal("wal", journalMode, ignoreCase: true);
 
-    private sealed class TestDbContextFactory(DbContextOptions<SivDbContext> options) : IDbContextFactory<SivDbContext>
-    {
-        public SivDbContext CreateDbContext() => new(options);
+            var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            await using var colsCmd = checkConn.CreateCommand();
+            colsCmd.CommandText = "PRAGMA table_info(Prices);";
+            await using var reader = await colsCmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                columns.Add(reader.GetString(1));
+
+            Assert.Contains("RequestUrl", columns);
+            Assert.Contains("IsUnavailable", columns);
+        }
+
+        var legacyRow = await legacyRepo.GetPriceAsync("Legacy Case");
+        Assert.NotNull(legacyRow);
+        Assert.Equal(1.75m, legacyRow.PriceUSD);
+        Assert.Equal(new DateTime(2026, 1, 15, 8, 30, 0, DateTimeKind.Utc), legacyRow.UpdatedAt);
+        Assert.False(legacyRow.IsUnavailable);
     }
 }

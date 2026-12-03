@@ -1,37 +1,40 @@
-using Microsoft.AspNetCore.DataProtection;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace SIV.Infrastructure.Security;
+
+[JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(List<SavedAccount>))]
+internal sealed partial class AccountStorageJsonContext : JsonSerializerContext;
 
 public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
 {
     private const int MaxAccounts = 5;
 
+    private static readonly byte[] MagicHeader = "SIV2"u8.ToArray();
+    private static readonly byte[] DpapiEntropy = "SIV.AccountTokens.v2"u8.ToArray();
+
     private readonly string _manifestPath;
     private readonly string _tokensPath;
-    private readonly IDataProtector _protector;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
-    public AccountSessionStorage(IDataProtectionProvider dpProvider)
-        : this(dpProvider, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV"))
+    public AccountSessionStorage()
+        : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV"))
     {
     }
 
-    internal AccountSessionStorage(IDataProtectionProvider dpProvider, string basePath)
+    internal AccountSessionStorage(string basePath)
     {
         _manifestPath = Path.Combine(basePath, "accounts.json");
         _tokensPath = Path.Combine(basePath, "tokens");
-        Directory.CreateDirectory(_tokensPath);
-        _protector = dpProvider.CreateProtector("SIV.AccountTokens");
+        EnsureSecureTokensDirectory(_tokensPath);
+        CleanupLegacyKeysDirectory(basePath);
     }
 
     public async Task<IReadOnlyList<SavedAccount>> GetSavedAccountsAsync()
@@ -83,9 +86,8 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
             var path = GetTokenPath(accountName);
             if (!File.Exists(path)) return null;
 
-            var encrypted = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
-            var decrypted = _protector.Unprotect(encrypted);
-            return Encoding.UTF8.GetString(decrypted);
+            var payload = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
+            return UnprotectToken(payload);
         }
         catch
         {
@@ -124,7 +126,7 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
             if (string.IsNullOrWhiteSpace(json))
                 return [];
 
-            return JsonSerializer.Deserialize<List<SavedAccount>>(json, JsonOptions) ?? [];
+            return JsonSerializer.Deserialize(json, AccountStorageJsonContext.Default.ListSavedAccount) ?? [];
         }
         catch (JsonException)
         {
@@ -142,15 +144,102 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
-        var json = JsonSerializer.Serialize(accounts, JsonOptions);
+        var json = JsonSerializer.Serialize(accounts, AccountStorageJsonContext.Default.ListSavedAccount);
         await WriteAllTextAtomicAsync(_manifestPath, json).ConfigureAwait(false);
     }
 
     private async Task SaveTokenAsync(string accountName, string refreshToken)
     {
-        Directory.CreateDirectory(_tokensPath);
-        var encrypted = _protector.Protect(Encoding.UTF8.GetBytes(refreshToken));
+        EnsureSecureTokensDirectory(_tokensPath);
+        var encrypted = ProtectToken(refreshToken);
         await WriteAllBytesAtomicAsync(GetTokenPath(accountName), encrypted).ConfigureAwait(false);
+    }
+
+    internal static byte[] ProtectToken(string refreshToken)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Windows DPAPI token protection is only supported on Windows.");
+
+        var plainBytes = Encoding.UTF8.GetBytes(refreshToken);
+        try
+        {
+            var encrypted = ProtectedData.Protect(plainBytes, DpapiEntropy, DataProtectionScope.CurrentUser);
+            var payload = new byte[MagicHeader.Length + encrypted.Length];
+            Buffer.BlockCopy(MagicHeader, 0, payload, 0, MagicHeader.Length);
+            Buffer.BlockCopy(encrypted, 0, payload, MagicHeader.Length, encrypted.Length);
+            return payload;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+        }
+    }
+
+    internal static string? UnprotectToken(byte[] payload)
+    {
+        if (!OperatingSystem.IsWindows())
+            return null;
+
+        // Legacy ASP.NET Core DataProtection blobs lack the "SIV2" magic prefix; return null so user re-authenticates once.
+        if (payload.Length <= MagicHeader.Length || !payload.AsSpan(0, MagicHeader.Length).SequenceEqual(MagicHeader))
+            return null;
+
+        var cipherBytes = payload[MagicHeader.Length..];
+        var plainBytes = ProtectedData.Unprotect(cipherBytes, DpapiEntropy, DataProtectionScope.CurrentUser);
+        try
+        {
+            return Encoding.UTF8.GetString(plainBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plainBytes);
+        }
+    }
+
+    private static void EnsureSecureTokensDirectory(string tokensPath)
+    {
+        Directory.CreateDirectory(tokensPath);
+
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        try
+        {
+            var currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser is null)
+                return;
+
+            var dirInfo = new DirectoryInfo(tokensPath);
+            var security = dirInfo.GetAccessControl();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule existingRule in security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)))
+                security.RemoveAccessRuleSpecific(existingRule);
+
+            security.AddAccessRule(new FileSystemAccessRule(
+                currentUser,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+            dirInfo.SetAccessControl(security);
+        }
+        catch
+        {
+            // Best-effort ACL restriction; DPAPI CurrentUser scope still binds decryption to the Windows user profile.
+        }
+    }
+
+    private static void CleanupLegacyKeysDirectory(string basePath)
+    {
+        try
+        {
+            var legacyKeysDir = Path.Combine(basePath, "keys");
+            if (Directory.Exists(legacyKeysDir))
+                Directory.Delete(legacyKeysDir, recursive: true);
+        }
+        catch
+        {
+        }
     }
 
     private static async Task WriteAllTextAtomicAsync(string path, string content)
@@ -202,7 +291,7 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
 
     private string GetTokenPath(string accountName) =>
         Path.Combine(_tokensPath, Convert.ToHexString(
-            System.Security.Cryptography.SHA256.HashData(
+            SHA256.HashData(
                 Encoding.UTF8.GetBytes(accountName.ToLowerInvariant())))[..16]);
 
     public void Dispose()

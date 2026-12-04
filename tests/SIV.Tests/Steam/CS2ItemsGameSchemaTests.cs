@@ -326,4 +326,48 @@ public class CS2ItemsGameSchemaTests : IDisposable
         Assert.True(mapped.IsTemporaryTradeLock);
         Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(future312), mapped.TradeLockExpiresAt);
     }
+
+    [Fact]
+    public void IsValidLocalizationFile_AcceptsUtf8BomWithLeadingBlankLineAndRejectsHtml()
+    {
+        var validPath = Path.Combine(_tempDir, "bom_blank_loc.txt");
+        File.WriteAllBytes(validPath, [0xEF, 0xBB, 0xBF, (byte)'\n', .. System.Text.Encoding.UTF8.GetBytes("\"lang\"\n{\n\"Tokens\"\n{\n\"CSGO_Tool_Casket_Tag\" \"Storage Unit\"\n}\n}\n")]);
+
+        var htmlPath = Path.Combine(_tempDir, "html_loc.txt");
+        File.WriteAllText(htmlPath, "\n  <html>404 Not Found</html>");
+
+        var schemaType = typeof(CS2ItemDefinitionProvider).Assembly.GetType("SIV.Infrastructure.Steam.GC.CS2ItemsGameSchema");
+        var method = schemaType!.GetMethod("IsValidLocalizationFile", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+
+        Assert.True((bool)method!.Invoke(null, [validPath])!);
+        Assert.False((bool)method.Invoke(null, [htmlPath])!);
+    }
+
+    [Fact]
+    public void ShareIconsByDefIndex_DoesNotOverwriteDifferentStickersOrSkinsSharingDefIndex()
+    {
+        var method = typeof(CS2GCService).GetMethod("ShareIconsByDefIndex", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+
+        var items = new List<SIV.Domain.Entities.InventoryItem>
+        {
+            new() { Id = 1, DefIndex = 1209, MarketHashName = "Sticker | s1mple (Holo) | Paris 2023", IconUrl = "icon-s1mple" },
+            new() { Id = 2, DefIndex = 1209, MarketHashName = "Sticker | s1mple (Holo) | Paris 2023", IconUrl = "" },
+            new() { Id = 3, DefIndex = 1209, MarketHashName = "Sticker | MOUZ (Gold) | Paris 2023", IconUrl = "" },
+            new() { Id = 4, DefIndex = 7, PaintIndex = 282, MarketHashName = "AK-47 | Redline (Field-Tested)", IconUrl = "icon-ak-redline" },
+            new() { Id = 5, DefIndex = 7, PaintIndex = 282, MarketHashName = "AK-47 | Redline (Minimal Wear)", IconUrl = "" },
+            new() { Id = 6, DefIndex = 7, PaintIndex = 302, MarketHashName = "AK-47 | Vulcan (Field-Tested)", IconUrl = "" },
+            new() { Id = 7, DefIndex = 4818, MarketHashName = "Dreams & Nightmares Case", IconUrl = "icon-case" },
+            new() { Id = 8, DefIndex = 4818, MarketHashName = "Dreams & Nightmares Case", IconUrl = "" }
+        };
+
+        method!.Invoke(null, [items]);
+
+        Assert.Equal("icon-s1mple", items[1].IconUrl);      // same sticker shares icon
+        Assert.Equal("", items[2].IconUrl);                 // different sticker MUST NOT inherit s1mple icon
+        Assert.Equal("icon-ak-redline", items[4].IconUrl);  // same skin shares icon across wear
+        Assert.Equal("", items[5].IconUrl);                 // different AK skin MUST NOT inherit Redline icon
+        Assert.Equal("icon-case", items[7].IconUrl);        // same case shares icon
+    }
 }

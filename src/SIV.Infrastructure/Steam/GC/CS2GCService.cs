@@ -1223,21 +1223,41 @@ public sealed partial class CS2GCService : IGCService, IDisposable
 
     private static void ShareIconsByDefIndex(List<InventoryItem> items)
     {
-        var iconByDefIndex = new Dictionary<uint, string>();
+        var iconByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
         {
-            if (!string.IsNullOrEmpty(item.IconUrl))
-                iconByDefIndex.TryAdd(item.DefIndex, item.IconUrl);
+            if (string.IsNullOrEmpty(item.IconUrl))
+                continue;
+
+            var key = BuildIconShareKey(item);
+            if (key is not null)
+                iconByKey.TryAdd(key, item.IconUrl);
         }
 
         foreach (var item in items)
         {
-            if (string.IsNullOrEmpty(item.IconUrl)
-                && iconByDefIndex.TryGetValue(item.DefIndex, out var sharedIcon))
-            {
+            if (!string.IsNullOrEmpty(item.IconUrl))
+                continue;
+
+            var key = BuildIconShareKey(item);
+            if (key is not null && iconByKey.TryGetValue(key, out var sharedIcon))
                 item.IconUrl = sharedIcon;
-            }
         }
+    }
+
+    private static string? BuildIconShareKey(InventoryItem item)
+    {
+        if (item.DefIndex is 1209 or 1348 or 1349 or 1355 || item.IsGraffiti)
+        {
+            return !string.IsNullOrWhiteSpace(item.MarketHashName)
+                ? $"mhn:{item.MarketHashName}"
+                : null;
+        }
+
+        if (item.PaintIndex > 0)
+            return $"skin:{item.DefIndex}:{item.PaintIndex}";
+
+        return $"def:{item.DefIndex}";
     }
 
     private static WebApiItemData MergeWebApiItemData(WebApiItemData existing, WebApiItemData candidate)

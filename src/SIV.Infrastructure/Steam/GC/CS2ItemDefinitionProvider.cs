@@ -240,7 +240,10 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         if (WeaponNames.TryGetValue(defIndex, out var name))
             return name;
 
-        return _schema.Value.Items.GetValueOrDefault((int)defIndex);
+        if (_schema.Value.Items.TryGetValue((int)defIndex, out var schemaName) && !string.IsNullOrWhiteSpace(schemaName))
+            return schemaName;
+
+        return SpecialItems.GetValueOrDefault(defIndex);
     }
 
     public string? GetItemIconPath(uint defIndex, int paintIndex, int stickerKitId = 0, int keychainId = 0, int graffitiTintId = 0)

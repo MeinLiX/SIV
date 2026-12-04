@@ -728,7 +728,7 @@ internal sealed class CS2ItemsGameSchema
         });
     }
 
-    private static bool IsValidLocalizationFile(string path)
+    internal static bool IsValidLocalizationFile(string path)
     {
         try
         {
@@ -736,8 +736,20 @@ internal sealed class CS2ItemsGameSchema
                 return false;
 
             using var reader = File.OpenText(path);
-            var firstLine = reader.ReadLine() ?? string.Empty;
-            return !string.IsNullOrWhiteSpace(firstLine) && !firstLine.TrimStart().StartsWith('<');
+            for (var i = 0; i < 16; i++)
+            {
+                var line = reader.ReadLine();
+                if (line is null)
+                    return false;
+
+                var trimmed = line.AsSpan().TrimStart("\uFEFF \t");
+                if (trimmed.IsEmpty)
+                    continue;
+
+                return !trimmed.StartsWith("<", StringComparison.Ordinal);
+            }
+
+            return false;
         }
         catch
         {

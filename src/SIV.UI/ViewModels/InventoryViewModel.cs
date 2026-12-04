@@ -86,12 +86,27 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private string _rateLimitBannerMessage = string.Empty;
 
+    public int PricingCompleted =>
+        PricingTotal > 0 ? Math.Min(PricingTotal, PricingProgress + PricingFailed) : 0;
+
+    public int PricingPercent =>
+        PricingTotal > 0 ? (int)Math.Round(PricingCompleted * 100.0 / PricingTotal) : 0;
+
+    public bool IsPricingIndeterminate => IsPricingRunning && PricingTotal <= 0;
+
     public string PricingStatusText =>
-        PricingTotal > 0 ? $"{PricingProgress} / {PricingTotal}" : string.Empty;
+        PricingTotal > 0
+            ? $"Fetching prices: {PricingCompleted} / {PricingTotal} ({PricingPercent}%)"
+            : "Fetching prices...";
+
+    public string PricingCompactStatusText =>
+        PricingTotal > 0
+            ? $"{PricingCompleted} / {PricingTotal} ({PricingPercent}%)"
+            : "Fetching...";
 
     public string PricingTooltipText =>
         PricingTotal > 0
-            ? $"Fetching prices\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingProgress - PricingFailed)} remaining"
+            ? $"Fetching prices ({PricingPercent}%)\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingCompleted)} remaining"
             : string.Empty;
 
     [ObservableProperty]
@@ -222,6 +237,11 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
+            PricingProgress = 0;
+            PricingFailed = 0;
+            PricingTotal = marketNames.Count;
+            NotifyPricingProgressProperties();
+
             await _pricingService.StartPriceFetchAsync(_appId, marketNames, cts.Token);
         }
         catch (OperationCanceledException)
@@ -235,6 +255,7 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         finally
         {
             IsPricingRunning = false;
+            OnPropertyChanged(nameof(IsPricingIndeterminate));
             if (ReferenceEquals(_pricingCts, cts))
                 _pricingCts = null;
             try { cts.Dispose(); } catch { }
@@ -1059,9 +1080,18 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         PricingProgress = progress.FetchedItems;
         PricingTotal = progress.TotalItems;
         PricingFailed = progress.FailedItems;
+        NotifyPricingProgressProperties();
+        StatusText = PricingStatusText;
+    }
+
+    private void NotifyPricingProgressProperties()
+    {
+        OnPropertyChanged(nameof(PricingCompleted));
+        OnPropertyChanged(nameof(PricingPercent));
+        OnPropertyChanged(nameof(IsPricingIndeterminate));
         OnPropertyChanged(nameof(PricingStatusText));
+        OnPropertyChanged(nameof(PricingCompactStatusText));
         OnPropertyChanged(nameof(PricingTooltipText));
-        StatusText = $"Fetching prices: {progress.FetchedItems}/{progress.TotalItems}";
     }
 
     private static string GetLogDirectory()

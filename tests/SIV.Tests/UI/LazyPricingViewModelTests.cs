@@ -180,6 +180,40 @@ public class LazyPricingViewModelTests
         Assert.Equal(0, pricing.RateLimitSubscriberCount);
     }
 
+    [Fact]
+    public async Task CasketDetailViewModel_FetchPrices_RefreshesBulkPricesAndFormatsPercentProgress()
+    {
+        var pricing = new SpyPricingService
+        {
+            CachedPrices = new Dictionary<string, PriceResult>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Sticker A"] = new("Sticker A", 1.10m, "csgotrader_steam", DateTime.UtcNow, FromCache: true),
+                ["Sticker B"] = new("Sticker B", 2.20m, "csgotrader_steam", DateTime.UtcNow, FromCache: true)
+            }
+        };
+        var nav = new NavigationService();
+        var settings = new FakeSettings { UseBulkPriceFeed = false };
+        var contents = new List<InventoryItem>
+        {
+            new() { Id = 1, Name = "Sticker A", BaseName = "Sticker", MarketHashName = "Sticker A", GroupKey = "g1", CanFetchMarketPrice = true },
+            new() { Id = 2, Name = "Sticker B", BaseName = "Sticker", MarketHashName = "Sticker B", GroupKey = "g2", CanFetchMarketPrice = true }
+        };
+
+        using var vm = new CasketDetailViewModel(
+            "Sticker Vault", null, contents, nav,
+            pricingService: pricing, settingsService: settings, appId: 730, casketId: 9001);
+
+        await vm.FetchPricesCommand.ExecuteAsync(null);
+
+        Assert.Equal(2, vm.PricingTotal);
+        Assert.Equal(2, vm.PricingCompleted);
+        Assert.Equal(100, vm.PricingPercent);
+        Assert.Equal("Fetching prices: 2 / 2 (100%)", vm.PricingStatusText);
+        Assert.Equal("2 / 2 (100%)", vm.PricingCompactStatusText);
+        Assert.Equal(2, pricing.PriorityRequests.Count);
+        Assert.All(pricing.PriorityRequests, r => Assert.True(r.ForceRefresh));
+    }
+
     private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 3000)
     {
         var deadline = Environment.TickCount64 + timeoutMs;
@@ -234,9 +268,11 @@ public class LazyPricingViewModelTests
         public Task<PriceSummaryDto> GetSummaryAsync(IReadOnlyList<InventoryGroupDto> groups, CancellationToken ct = default) => Task.FromResult(new PriceSummaryDto(0, 0, 0, 0, null, groups));
         public Task<IReadOnlyList<PriceResult>> LoadCachedPricesAsync(IReadOnlyList<string> marketHashNames, CancellationToken ct = default) => Task.FromResult<IReadOnlyList<PriceResult>>([]);
 
+        public Dictionary<string, PriceResult> CachedPrices { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
         public Task<IReadOnlyDictionary<string, PriceResult>> GetCachedPricesAsync(
             IEnumerable<string> marketHashNames, int appId = 730, bool includeStale = true, CancellationToken ct = default)
-            => Task.FromResult<IReadOnlyDictionary<string, PriceResult>>(new Dictionary<string, PriceResult>());
+            => Task.FromResult<IReadOnlyDictionary<string, PriceResult>>(CachedPrices);
 
         public void UpdateScope(string scopeId, IReadOnlyCollection<string> marketHashNames, MarketPricePriority priority, int appId = 730)
             => Scopes[scopeId] = (new HashSet<string>(marketHashNames, StringComparer.OrdinalIgnoreCase), priority);

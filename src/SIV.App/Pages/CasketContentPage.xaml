@@ -80,9 +80,26 @@
             <InfoBar Severity="Warning" IsClosable="False"
                      IsOpen="{x:Bind ViewModel.IsRateLimited, Mode=OneWay}"
                      Message="{x:Bind ViewModel.RateLimitBannerMessage, Mode=OneWay}" />
-            <ProgressBar Maximum="{x:Bind ViewModel.PricingTotal, Mode=OneWay}"
-                         Value="{x:Bind ViewModel.PricingProgress, Mode=OneWay}"
-                         Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}" />
+            <StackPanel Spacing="4"
+                        Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ProgressRing Grid.Column="0" IsActive="True" Width="14" Height="14" />
+                    <TextBlock Grid.Column="1"
+                               Text="{x:Bind ViewModel.PricingStatusText, Mode=OneWay}"
+                               ToolTipService.ToolTip="{x:Bind ViewModel.PricingTooltipText, Mode=OneWay}"
+                               FontSize="12" VerticalAlignment="Center" Opacity="0.85" />
+                    <Button Grid.Column="2" Content="Cancel" Padding="8,2" FontSize="12"
+                            Command="{x:Bind ViewModel.CancelFetchPricesCommand}" />
+                </Grid>
+                <ProgressBar Maximum="{x:Bind ViewModel.PricingTotal, Mode=OneWay}"
+                             Value="{x:Bind ViewModel.PricingCompleted, Mode=OneWay}"
+                             IsIndeterminate="{x:Bind ViewModel.IsPricingIndeterminate, Mode=OneWay}" />
+            </StackPanel>
         </StackPanel>
 
         <ListView x:Name="GroupsListView" Grid.Row="3" ItemsSource="{x:Bind ViewModel.Groups, Mode=OneWay}"
@@ -290,7 +307,7 @@
                             <ToolTip Content="{x:Bind ViewModel.PricingTooltipText, Mode=OneWay}" />
                         </ToolTipService.ToolTip>
                         <ProgressRing IsActive="True" Width="14" Height="14" />
-                        <TextBlock Text="{x:Bind ViewModel.PricingStatusText, Mode=OneWay}"
+                        <TextBlock Text="{x:Bind ViewModel.PricingCompactStatusText, Mode=OneWay}"
                                    FontSize="12" VerticalAlignment="Center" Opacity="0.75" />
                     </StackPanel>
                 </StackPanel>

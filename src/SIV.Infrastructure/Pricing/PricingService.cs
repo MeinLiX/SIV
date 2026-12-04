@@ -96,22 +96,39 @@ public sealed class PricingService : IPricingService, IDisposable
         if (appId == CsgoTraderPriceFeed.Cs2AppId && _settings.UseBulkPriceFeed)
             await _scheduler.EnsureBulkPricesLoadedAsync((int)appId, distinct, ct).ConfigureAwait(false);
 
-        // Determine which items are still missing or stale (skip fresh & negative-cached items).
+        // Determine which items still need a live Steam Market price.
+        // Bulk-feed prices ("csgotrader_steam") are great for instant bootstrap,
+        // but an explicit "Fetch Prices" click should refresh them against live Steam Market.
         var freshMap = await _scheduler.GetCachedPricesAsync(distinct, (int)appId, includeStale: false, ct)
             .ConfigureAwait(false);
 
+        var liveFreshNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fetched = 0;
+        var failed = 0;
+        foreach (var (name, result) in freshMap)
+        {
+            if (string.Equals(result.Source, CsgoTraderPriceFeed.SourceName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            liveFreshNames.Add(name);
+            if (result.PriceUSD.HasValue)
+                fetched++;
+            else if (result.IsUnavailable)
+                failed++;
+        }
+
         var total = distinct.Count;
-        var fetched = freshMap.Values.Count(r => r.PriceUSD.HasValue);
-        var failed = freshMap.Values.Count(r => r.IsUnavailable);
-        var pending = distinct.Where(n => !freshMap.ContainsKey(n)).ToList();
+        var pending = distinct.Where(n => !liveFreshNames.Contains(n)).ToList();
 
-        UpdateProgress(new PriceFetchProgress(total, fetched, failed, SessionStatus.InProgress, null));
-
+        // If every item already has a fresh live price, honor the user's explicit click by refreshing all of them.
         if (pending.Count == 0)
         {
-            UpdateProgress(new PriceFetchProgress(total, fetched, failed, SessionStatus.Completed, null));
-            return;
+            fetched = 0;
+            failed = 0;
+            pending = distinct;
         }
+
+        UpdateProgress(new PriceFetchProgress(total, fetched, failed, SessionStatus.InProgress, null));
 
         try
         {
@@ -123,7 +140,7 @@ public sealed class PricingService : IPricingService, IDisposable
                     name,
                     MarketPricePriority.Background,
                     (int)appId,
-                    forceRefresh: false,
+                    forceRefresh: true,
                     skipCacheCheck: true,
                     ct).ConfigureAwait(false);
 

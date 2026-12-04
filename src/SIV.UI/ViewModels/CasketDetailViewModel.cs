@@ -84,12 +84,27 @@ public partial class CasketDetailViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private string _rateLimitBannerMessage = string.Empty;
 
+    public int PricingCompleted =>
+        PricingTotal > 0 ? Math.Min(PricingTotal, PricingProgress + PricingFailed) : 0;
+
+    public int PricingPercent =>
+        PricingTotal > 0 ? (int)Math.Round(PricingCompleted * 100.0 / PricingTotal) : 0;
+
+    public bool IsPricingIndeterminate => IsPricingRunning && PricingTotal <= 0;
+
     public string PricingStatusText =>
-        PricingTotal > 0 ? $"{PricingProgress} / {PricingTotal}" : string.Empty;
+        PricingTotal > 0
+            ? $"Fetching prices: {PricingCompleted} / {PricingTotal} ({PricingPercent}%)"
+            : "Fetching prices...";
+
+    public string PricingCompactStatusText =>
+        PricingTotal > 0
+            ? $"{PricingCompleted} / {PricingTotal} ({PricingPercent}%)"
+            : "Fetching...";
 
     public string PricingTooltipText =>
         PricingTotal > 0
-            ? $"Fetching prices\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingProgress - PricingFailed)} remaining"
+            ? $"Fetching prices ({PricingPercent}%)\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingCompleted)} remaining"
             : string.Empty;
 
     [ObservableProperty]
@@ -379,25 +394,40 @@ public partial class CasketDetailViewModel : ViewModelBase, IDisposable
             }
 
             var freshMap = await _pricingService.GetCachedPricesAsync(marketNames, effectiveAppId, includeStale: false, ct);
-            var fetched = freshMap.Values.Count(r => r.PriceUSD.HasValue);
-            var failed = freshMap.Values.Count(r => r.IsUnavailable);
-            var pending = marketNames.Where(n => !freshMap.ContainsKey(n)).ToList();
+            var liveFreshNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var fetched = 0;
+            var failed = 0;
+            foreach (var (name, result) in freshMap)
+            {
+                if (string.Equals(result.Source, "csgotrader_steam", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                liveFreshNames.Add(name);
+                if (result.PriceUSD.HasValue)
+                    fetched++;
+                else if (result.IsUnavailable)
+                    failed++;
+            }
+
+            var pending = marketNames.Where(n => !liveFreshNames.Contains(n)).ToList();
+            if (pending.Count == 0)
+            {
+                fetched = 0;
+                failed = 0;
+                pending = marketNames;
+            }
 
             PricingTotal = marketNames.Count;
             PricingProgress = fetched;
             PricingFailed = failed;
-            OnPropertyChanged(nameof(PricingStatusText));
-            OnPropertyChanged(nameof(PricingTooltipText));
-
-            if (pending.Count == 0)
-                return;
+            NotifyPricingProgressProperties();
 
             // Dispatch through the unified deduplicating scheduler at Background priority
             // so visible casket viewport items (Visible) and hover items (Immediate) preempt.
             var tasks = pending.Select(async name =>
             {
                 var result = await _pricingService.RequestPriorityPriceAsync(
-                    name, MarketPricePriority.Background, effectiveAppId, forceRefresh: false, ct);
+                    name, MarketPricePriority.Background, effectiveAppId, forceRefresh: true, ct);
 
                 if (result?.PriceUSD is not null)
                     Interlocked.Increment(ref fetched);
@@ -411,8 +441,7 @@ public partial class CasketDetailViewModel : ViewModelBase, IDisposable
                         ApplyPriceResult(result, immediateSummary: false);
                     PricingProgress = Volatile.Read(ref fetched);
                     PricingFailed = Volatile.Read(ref failed);
-                    OnPropertyChanged(nameof(PricingStatusText));
-                    OnPropertyChanged(nameof(PricingTooltipText));
+                    NotifyPricingProgressProperties();
                 }
 
                 if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
@@ -434,10 +463,21 @@ public partial class CasketDetailViewModel : ViewModelBase, IDisposable
         finally
         {
             IsPricingRunning = false;
+            OnPropertyChanged(nameof(IsPricingIndeterminate));
             if (ReferenceEquals(_pricingCts, cts))
                 _pricingCts = null;
             try { cts.Dispose(); } catch { }
         }
+    }
+
+    private void NotifyPricingProgressProperties()
+    {
+        OnPropertyChanged(nameof(PricingCompleted));
+        OnPropertyChanged(nameof(PricingPercent));
+        OnPropertyChanged(nameof(IsPricingIndeterminate));
+        OnPropertyChanged(nameof(PricingStatusText));
+        OnPropertyChanged(nameof(PricingCompactStatusText));
+        OnPropertyChanged(nameof(PricingTooltipText));
     }
 
     [RelayCommand]

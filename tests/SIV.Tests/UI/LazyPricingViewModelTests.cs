@@ -105,12 +105,12 @@ public class LazyPricingViewModelTests
 
         // Rate limit state updates banner (allow async dispatch on loaded CI runners)
         pricing.EmitRateLimit(new RateLimitStatus(true, DateTime.UtcNow.AddSeconds(45), 1, 5000, "Paused"));
-        await WaitUntilAsync(() => vm.IsRateLimited);
+        await WaitUntilAsync(() => vm.IsRateLimited && vm.RateLimitBannerMessage.Contains("rate limit", StringComparison.OrdinalIgnoreCase));
         Assert.True(vm.IsRateLimited);
         Assert.Contains("rate limit", vm.RateLimitBannerMessage, StringComparison.OrdinalIgnoreCase);
 
         pricing.EmitRateLimit(new RateLimitStatus(false, null, 0, 2500, null));
-        await WaitUntilAsync(() => !vm.IsRateLimited);
+        await WaitUntilAsync(() => !vm.IsRateLimited && string.IsNullOrEmpty(vm.RateLimitBannerMessage));
         Assert.False(vm.IsRateLimited);
         Assert.Equal(string.Empty, vm.RateLimitBannerMessage);
 

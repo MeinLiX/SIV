@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Storage.Streams;
 
 namespace SIV.App.Converters;
 
@@ -10,10 +11,21 @@ public sealed class BytesToImageConverter : IValueConverter
         if (value is not byte[] bytes || bytes.Length == 0)
             return null;
 
-        var bitmap = new BitmapImage();
-        using var stream = new MemoryStream(bytes);
-        bitmap.SetSource(stream.AsRandomAccessStream());
-        return bitmap;
+        try
+        {
+            var bitmap = new BitmapImage();
+            using var ras = new InMemoryRandomAccessStream();
+            var output = ras.AsStreamForWrite();
+            output.Write(bytes, 0, bytes.Length);
+            output.Flush();
+            ras.Seek(0);
+            bitmap.SetSource(ras);
+            return bitmap;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public object ConvertBack(object value, Type targetType, object parameter, string language)

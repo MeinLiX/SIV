@@ -78,7 +78,7 @@ public partial class App : Microsoft.UI.Xaml.Application
     {
         if (e.Exception is not null)
         {
-            Log.Error(e.Exception, "Unhandled UI exception");
+            Log.Error(e.Exception, "Unhandled UI exception. Message={Message}", e.Message);
         }
         else
         {

@@ -74,9 +74,14 @@ public sealed class AuthService : IAuthService, IDisposable
                 _ => new AuthResult(AuthResultType.Failed, logonResult.Result.ToString())
             };
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return new AuthResult(AuthResultType.Failed, "Login cancelled");
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            _logger.LogError(ex, "Steam credential authentication timed out");
+            return new AuthResult(AuthResultType.Failed, "Connection to Steam timed out — please try again");
         }
         catch (AuthenticationException ex)
         {
@@ -128,9 +133,14 @@ public sealed class AuthService : IAuthService, IDisposable
 
             return new AuthResult(AuthResultType.Failed, logonResult.Result.ToString());
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return new AuthResult(AuthResultType.Failed, "QR login cancelled");
+        }
+        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+        {
+            _logger.LogError(ex, "QR authentication timed out");
+            return new AuthResult(AuthResultType.Failed, "Connection to Steam timed out — please try again");
         }
         catch (AuthenticationException ex)
         {

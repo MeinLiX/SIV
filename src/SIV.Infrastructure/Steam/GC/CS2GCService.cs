@@ -164,6 +164,7 @@ public sealed partial class CS2GCService : IGCService, IDisposable
 
         if (cached != null)
         {
+            await EnsureIconsLoadedAsync(ct).ConfigureAwait(false);
             var inventoryItems = cached.Where(i => !IsContainedInCasket(i)).Select(MapToInventoryItem).ToList();
             ApplyAcquiredOrder(inventoryItems);
             _logger.LogInformation("Using cached items: {Total} total, {Filtered} in inventory ({Excluded} casket-contained excluded)",
@@ -187,6 +188,7 @@ public sealed partial class CS2GCService : IGCService, IDisposable
         try
         {
             var items = await tcs.Task.WaitAsync(GcRequestTimeout, ct).ConfigureAwait(false);
+            await EnsureIconsLoadedAsync(ct).ConfigureAwait(false);
             var inventoryItems = items.Where(i => !IsContainedInCasket(i)).Select(MapToInventoryItem).ToList();
             ApplyAcquiredOrder(inventoryItems);
             _logger.LogInformation("Received {Total} items from GC, {Filtered} in inventory ({Excluded} casket-contained excluded)",
@@ -233,6 +235,7 @@ public sealed partial class CS2GCService : IGCService, IDisposable
                 _logger.LogInformation(
                     "Found {Count} items for CasketId={CasketId} already in SO cache, skipping GC request",
                     cachedCasketItems.Count, casketId);
+                await EnsureIconsLoadedAsync(ct).ConfigureAwait(false);
                 return MapAndEnrichCasketItems(cachedCasketItems, casketId);
             }
         }
@@ -254,7 +257,10 @@ public sealed partial class CS2GCService : IGCService, IDisposable
                 }
 
                 if (cachedAfterWait is { Count: > 0 })
+                {
+                    await EnsureIconsLoadedAsync(ct).ConfigureAwait(false);
                     return MapAndEnrichCasketItems(cachedAfterWait, casketId);
+                }
             }
 
             var casketTcs = new TaskCompletionSource<List<CSOEconItem>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -281,6 +287,7 @@ public sealed partial class CS2GCService : IGCService, IDisposable
                     }
                 }
 
+                await EnsureIconsLoadedAsync(ct).ConfigureAwait(false);
                 return MapAndEnrichCasketItems(items, casketId);
             }
             catch (TimeoutException ex)
@@ -303,6 +310,11 @@ public sealed partial class CS2GCService : IGCService, IDisposable
             _casketLock.Release();
         }
     }
+
+    private Task EnsureIconsLoadedAsync(CancellationToken ct)
+        => _itemDefs is CS2ItemDefinitionProvider cs2Defs
+            ? cs2Defs.EnsureIconsLoadedAsync(ct)
+            : Task.CompletedTask;
 
     private List<InventoryItem> MapAndEnrichCasketItems(List<CSOEconItem> items, ulong casketId)
     {

@@ -370,4 +370,48 @@ public class CS2ItemsGameSchemaTests : IDisposable
         Assert.Equal("", items[5].IconUrl);                 // different AK skin MUST NOT inherit Redline icon
         Assert.Equal("icon-case", items[7].IconUrl);        // same case shares icon
     }
+
+    [Fact]
+    public async Task CS2IconIndex_ResolvesStickersSkinsCasesKeychainsAndRejectsUntrustedHosts()
+    {
+        var json = """
+        {
+            "econ/stickers/paris2023/sig_s1mple_holo": "https://community.akamai.steamstatic.com/economy/image/s1mple-hash",
+            "econ/default_generated/weapon_ak47_cu_ak47_cobra_light": "https://community.akamai.steamstatic.com/economy/image/ak-redline-hash",
+            "econ/weapon_cases/crate_community_30": "https://community.akamai.steamstatic.com/economy/image/dreams-case-hash",
+            "econ/keychains/kc_lil_ava": "https://cdn.steamstatic.com/apps/730/icons/econ/keychains/kc_lil_ava.abc.png",
+            "econ/stickers/evil": "https://evil.example.com/malicious.png"
+        }
+        """;
+
+        var cachePath = Path.Combine(_tempDir, "cs2_images.json");
+        await File.WriteAllTextAsync(cachePath, json);
+
+        var iconIndexType = typeof(CS2ItemDefinitionProvider).Assembly.GetType("SIV.Infrastructure.Steam.GC.CS2IconIndex")!;
+        var iconIndexCtor = iconIndexType.GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            [typeof(string), typeof(HttpClient), typeof(Func<DateTime>)])!;
+        var iconIndex = iconIndexCtor.Invoke([_tempDir, null, null]);
+
+        var ensureMethod = iconIndexType.GetMethod("EnsureLoadedAsync", BindingFlags.Instance | BindingFlags.Public)!;
+        await (Task)ensureMethod.Invoke(iconIndex, [CancellationToken.None])!;
+
+        var tryGetSticker = iconIndexType.GetMethod("TryGetStickerIconUrl", BindingFlags.Instance | BindingFlags.Public)!;
+        object?[] stickerArgs = ["paris2023/sig_s1mple_holo", ""];
+        Assert.True((bool)tryGetSticker.Invoke(iconIndex, stickerArgs)!);
+        Assert.Equal("https://community.akamai.steamstatic.com/economy/image/s1mple-hash", (string)stickerArgs[1]!);
+
+        object?[] evilArgs = ["evil", ""];
+        Assert.False((bool)tryGetSticker.Invoke(iconIndex, evilArgs)!);
+
+        var tryGetSkin = iconIndexType.GetMethod("TryGetWeaponSkinIconUrl", BindingFlags.Instance | BindingFlags.Public)!;
+        object?[] skinArgs = ["weapon_ak47", "cu_ak47_cobra", ""];
+        Assert.True((bool)tryGetSkin.Invoke(iconIndex, skinArgs)!);
+        Assert.Equal("https://community.akamai.steamstatic.com/economy/image/ak-redline-hash", (string)skinArgs[2]!);
+
+        var tryGetIcon = iconIndexType.GetMethod("TryGetIconUrl", BindingFlags.Instance | BindingFlags.Public)!;
+        object?[] caseArgs = ["econ/weapon_cases/crate_community_30", ""];
+        Assert.True((bool)tryGetIcon.Invoke(iconIndex, caseArgs)!);
+        Assert.Equal("https://community.akamai.steamstatic.com/economy/image/dreams-case-hash", (string)caseArgs[1]!);
+    }
 }

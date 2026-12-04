@@ -14,6 +14,7 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     private volatile Lazy<Dictionary<string, int>> _paintIdsByInternalName;
     private readonly ConcurrentDictionary<string, string> _iconHashCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<uint, IReadOnlyList<PaintKitInfo>> _weaponPaintKitsCache = new();
+    private readonly CS2IconIndex? _iconIndex;
     private string? _resolvedSchemaPath;
 
     private static readonly Dictionary<int, string> RarityColorKeys = new()
@@ -206,6 +207,8 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
 
     public CS2ItemDefinitionProvider(ILogger<CS2ItemDefinitionProvider> logger)
     {
+        _iconIndex = new CS2IconIndex();
+        _iconIndex.WarmUpInBackground();
         _schema = new Lazy<CS2ItemsGameSchema>(() => LoadSchema(logger), LazyThreadSafetyMode.ExecutionAndPublication);
         _originMap = CreateOriginMapLazy();
         _containerDropMap = CreateContainerDropMapLazy();
@@ -213,11 +216,36 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
     }
 
     internal CS2ItemDefinitionProvider(CS2ItemsGameSchema schema)
+        : this(schema, null)
     {
+    }
+
+    internal CS2ItemDefinitionProvider(CS2ItemsGameSchema schema, CS2IconIndex? iconIndex)
+    {
+        _iconIndex = iconIndex;
         _schema = new Lazy<CS2ItemsGameSchema>(() => schema, LazyThreadSafetyMode.ExecutionAndPublication);
         _originMap = CreateOriginMapLazy();
         _containerDropMap = CreateContainerDropMapLazy();
         _paintIdsByInternalName = CreatePaintIdsByInternalNameLazy();
+    }
+
+    internal async Task EnsureIconsLoadedAsync(CancellationToken ct = default)
+    {
+        if (_iconIndex is null || _iconIndex.IsLoaded)
+            return;
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            await _iconIndex.EnsureLoadedAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+        }
+        catch
+        {
+        }
     }
 
     private Lazy<Dictionary<string, List<ItemOriginInfo>>> CreateOriginMapLazy() =>
@@ -261,9 +289,15 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         if (!string.IsNullOrEmpty(mhn) && _iconHashCache.TryGetValue(mhn, out var hash))
             return hash;
 
+        if (paintIndex > 0 && TryResolveSkinIconFromIndex(defIndex, paintIndex, out var skinIcon))
+            return skinIcon;
+
         var itemName = GetItemName(defIndex);
         if (!string.IsNullOrEmpty(itemName) && itemName != mhn && _iconHashCache.TryGetValue(itemName, out var nameHash))
             return nameHash;
+
+        if (paintIndex == 0 && TryResolveBaseItemIconFromIndex(defIndex, out var baseIcon))
+            return baseIcon;
 
         if (FallbackIcons.TryGetValue(defIndex, out var fallback))
             return fallback;
@@ -436,6 +470,13 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
                 return hash;
         }
 
+        if (_iconIndex is not null
+            && _schema.Value.StickerKitMaterials.TryGetValue(stickerKitId, out var material)
+            && _iconIndex.TryGetStickerIconUrl(material, out var cdnUrl))
+        {
+            return cdnUrl;
+        }
+
         return null;
     }
 
@@ -445,35 +486,42 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
             return null;
 
         var kitName = GetStickerKitName(stickerKitId);
-        if (string.IsNullOrEmpty(kitName))
-            return null;
-
-        var prefix = defIndex == 1348 ? "Sealed Graffiti" : "Graffiti";
-        var baseMhn = $"{prefix} | {kitName}";
-
-        // Try exact match with tint color first (e.g., "Sealed Graffiti | Sorry (Shark White)")
-        if (graffitiTintId > 0)
+        if (!string.IsNullOrEmpty(kitName))
         {
-            var tintName = GetGraffitiTintName(graffitiTintId);
-            if (!string.IsNullOrWhiteSpace(tintName))
+            var prefix = defIndex == 1348 ? "Sealed Graffiti" : "Graffiti";
+            var baseMhn = $"{prefix} | {kitName}";
+
+            // Try exact match with tint color first (e.g., "Sealed Graffiti | Sorry (Shark White)")
+            if (graffitiTintId > 0)
             {
-                var tintedMhn = $"{baseMhn} ({tintName})";
-                if (_iconHashCache.TryGetValue(tintedMhn, out var tintedHash))
-                    return tintedHash;
+                var tintName = GetGraffitiTintName(graffitiTintId);
+                if (!string.IsNullOrWhiteSpace(tintName))
+                {
+                    var tintedMhn = $"{baseMhn} ({tintName})";
+                    if (_iconHashCache.TryGetValue(tintedMhn, out var tintedHash))
+                        return tintedHash;
+                }
+            }
+
+            // Exact match without tint (works for unique/tournament graffiti)
+            if (_iconHashCache.TryGetValue(baseMhn, out var hash))
+                return hash;
+
+            // Fuzzy prefix match: any tint variant of the same graffiti
+            foreach (var (key, value) in _iconHashCache)
+            {
+                if (key.StartsWith(baseMhn, StringComparison.OrdinalIgnoreCase)
+                    && key.Length > baseMhn.Length
+                    && key[baseMhn.Length] == ' ')
+                    return value;
             }
         }
 
-        // Exact match without tint (works for unique/tournament graffiti)
-        if (_iconHashCache.TryGetValue(baseMhn, out var hash))
-            return hash;
-
-        // Fuzzy prefix match: any tint variant of the same graffiti
-        foreach (var (key, value) in _iconHashCache)
+        if (_iconIndex is not null
+            && _schema.Value.StickerKitMaterials.TryGetValue(stickerKitId, out var material)
+            && _iconIndex.TryGetStickerIconUrl(material, out var cdnUrl))
         {
-            if (key.StartsWith(baseMhn, StringComparison.OrdinalIgnoreCase)
-                && key.Length > baseMhn.Length
-                && key[baseMhn.Length] == ' ')
-                return value;
+            return cdnUrl;
         }
 
         return null;
@@ -493,9 +541,49 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         }
 
         if (_schema.Value.KeychainImagePaths.TryGetValue(keychainId, out var path))
-            return path;
+        {
+            if (_iconIndex is not null && _iconIndex.TryGetIconUrl(path, out var cdnUrl))
+                return cdnUrl;
+        }
 
         return null;
+    }
+
+    private bool TryResolveSkinIconFromIndex(uint defIndex, int paintIndex, out string url)
+    {
+        url = string.Empty;
+        if (_iconIndex is null)
+            return false;
+
+        if (WeaponEntityNames.TryGetValue(defIndex, out var entityName)
+            && _schema.Value.PaintKitInternalNames.TryGetValue(paintIndex, out var paintInternal)
+            && _iconIndex.TryGetWeaponSkinIconUrl(entityName, paintInternal, out url))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryResolveBaseItemIconFromIndex(uint defIndex, out string url)
+    {
+        url = string.Empty;
+        if (_iconIndex is null)
+            return false;
+
+        if (_schema.Value.ItemImagePaths.TryGetValue((int)defIndex, out var imagePath)
+            && _iconIndex.TryGetIconUrl(imagePath, out url))
+        {
+            return true;
+        }
+
+        if (WeaponEntityNames.TryGetValue(defIndex, out var entityName)
+            && _iconIndex.TryGetIconUrl($"econ/weapons/base_weapons/{entityName}", out url))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     public IReadOnlyList<ContainerDropInfo> GetContainerDrops(uint defIndex)
@@ -778,12 +866,14 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
                         continue;
 
                     var knifeMhn = $"★ {name}";
+                    var knifeIcon = ResolveIconHash(knifeMhn)
+                        ?? (TryResolveBaseItemIconFromIndex(knifeDefIndex, out var baseKnifeIcon) ? baseKnifeIcon : string.Empty);
                     drops.Add(new ContainerDropInfo
                     {
                         Name = name,
                         Subtitle = "Vanilla",
                         MarketHashName = knifeMhn,
-                        IconUrl = ResolveIconHash(knifeMhn) ?? string.Empty
+                        IconUrl = knifeIcon
                     });
                 }
             }
@@ -842,30 +932,35 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider
         if (IsKnife(defIndex))
         {
             var knifeMhn = $"★ {baseName}";
+            var knifeIcon = ResolveIconHash(knifeMhn)
+                ?? (TryResolveBaseItemIconFromIndex(defIndex, out var baseKnifeIcon) ? baseKnifeIcon : string.Empty);
             drop = new ContainerDropInfo
             {
                 Name = baseName,
                 Subtitle = "Vanilla",
                 MarketHashName = knifeMhn,
-                IconUrl = ResolveIconHash(knifeMhn) ?? string.Empty
+                IconUrl = knifeIcon
             };
 
             return true;
         }
 
-        var paintName = paintIdsByInternalName.TryGetValue(internalName, out var paintId)
-            ? GetPaintKitName(paintId)
-            : null;
+        var hasPaint = paintIdsByInternalName.TryGetValue(internalName, out var paintId);
+        var paintName = hasPaint ? GetPaintKitName(paintId) : null;
 
         var dropName = string.IsNullOrWhiteSpace(paintName) ? baseName : $"{baseName} | {paintName}";
         var prefix = IsKnife(defIndex) ? "★ " : "";
         var dropMhn = $"{prefix}{dropName}";
 
+        var dropIcon = ResolveIconHash(dropMhn);
+        if (string.IsNullOrEmpty(dropIcon) && _iconIndex is not null && _iconIndex.TryGetWeaponSkinIconUrl(entityName, internalName, out var skinCdnUrl))
+            dropIcon = skinCdnUrl;
+
         drop = new ContainerDropInfo
         {
             Name = dropName,
             MarketHashName = dropMhn,
-            IconUrl = ResolveIconHash(dropMhn) ?? string.Empty
+            IconUrl = dropIcon ?? string.Empty
         };
 
         return true;

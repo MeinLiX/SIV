@@ -9,6 +9,7 @@
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Platforms>x64;ARM64</Platforms>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Platform)' == 'x64'">
@@ -24,11 +25,10 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Serilog.Extensions.Logging" />
     <PackageReference Include="Serilog.Sinks.File" />
-    <PackageReference Include="Serilog.Sinks.Console" />
-    <PackageReference Include="Serilog.Sinks.Debug" />
+    <PackageReference Include="Serilog.Sinks.Console" Condition="'$(Configuration)' == 'Debug'" />
+    <PackageReference Include="Serilog.Sinks.Debug" Condition="'$(Configuration)' == 'Debug'" />
     <PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" />
   </ItemGroup>
 
@@ -40,14 +40,145 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="..\..\dump\cs2\items_game.txt" Link="dump\cs2\items_game.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\assets\games\cs2\cs2_main_icon.jpg" Link="Assets\games\cs2\cs2_main_icon.jpg" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="..\..\assets\app\siv_icon.ico" Link="Assets\app\siv_icon.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="..\..\assets\app\siv_icon.png" Link="Assets\app\siv_icon.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <UsingTask TaskName="GZipCompressFile" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <SourceFile ParameterType="System.String" Required="true" />
+      <DestinationFile ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var destDir = Path.GetDirectoryName(DestinationFile);
+        if (!string.IsNullOrEmpty(destDir))
+            Directory.CreateDirectory(destDir);
+        using (var input = File.OpenRead(SourceFile))
+        using (var output = File.Create(DestinationFile))
+        using (var gzip = new GZipStream(output, CompressionLevel.Optimal))
+        {
+            input.CopyTo(gzip);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <PropertyGroup>
+    <_ItemsGameSource>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\dump\cs2\items_game.txt'))</_ItemsGameSource>
+  </PropertyGroup>
+
+  <Target Name="CompressItemsGameSchema"
+          BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish"
+          Inputs="$(_ItemsGameSource)"
+          Outputs="$(IntermediateOutputPath)items_game.txt.gz"
+          Condition="Exists('$(_ItemsGameSource)')">
+    <GZipCompressFile SourceFile="$(_ItemsGameSource)" DestinationFile="$(IntermediateOutputPath)items_game.txt.gz" />
+  </Target>
+
+  <Target Name="IncludeCompressedItemsGameSchema"
+          DependsOnTargets="CompressItemsGameSchema"
+          BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish"
+          Condition="Exists('$(IntermediateOutputPath)items_game.txt.gz')">
+    <ItemGroup>
+      <ContentWithTargetPath Include="$(IntermediateOutputPath)items_game.txt.gz"
+                             TargetPath="dump\cs2\items_game.txt.gz"
+                             CopyToOutputDirectory="PreserveNewest"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ExcludeUnusedWinAppSdkCopyLocal"
+          AfterTargets="ResolveLockFileCopyLocalFiles"
+          BeforeTargets="_CopyFilesMarkedCopyLocal;ComputeFilesToPublish">
+    <ItemGroup>
+      <_UnusedWinAppSdkCopyLocal Include="@(ReferenceCopyLocalPaths)"
+          Condition="'%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.ML' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.AI' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.Widgets' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.Search' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.Windows.AI.MachineLearning' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime.DirectML' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime.Managed' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Microsoft.AI.DirectML' or
+                     '%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'System.Numerics.Tensors'" />
+      <ReferenceCopyLocalPaths Remove="@(_UnusedWinAppSdkCopyLocal)" />
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)"
+          Condition="'%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.ML' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.AI' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.Widgets' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.Search' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.Windows.AI.MachineLearning' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime.DirectML' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime.Managed' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'Microsoft.AI.DirectML' or
+                     '%(NativeCopyLocalItems.NuGetPackageId)' == 'System.Numerics.Tensors'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ExcludeUnusedWinAppSdkPublishFiles"
+          AfterTargets="ComputeFilesToPublish"
+          BeforeTargets="CopyFilesToPublishDirectory">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+          Condition="'%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.ML' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.AI' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.Widgets' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.WindowsAppSDK.Search' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.Windows.AI.MachineLearning' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime.DirectML' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.ML.OnnxRuntime.Managed' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.AI.DirectML' or
+                     '%(ResolvedFileToPublish.NuGetPackageId)' == 'System.Numerics.Tensors' or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('Microsoft.Windows.AI.', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('Microsoft.Windows.Widgets', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('Microsoft.Windows.Search', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('onnxruntime', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('DirectML.dll', StringComparison.OrdinalIgnoreCase))" />
+    </ItemGroup>
+  </Target>
 
   <Target Name="CopyAppPriToPublish" AfterTargets="Publish" Condition="Exists('$(OutDir)$(AssemblyName).pri')">
     <Copy SourceFiles="$(OutDir)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" />
+  </Target>
+
+  <UsingTask TaskName="PruneNonEnglishLocaleDirs" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <PublishDirectory ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        if (!Directory.Exists(PublishDirectory))
+            return true;
+        foreach (var dir in Directory.GetDirectories(PublishDirectory))
+        {
+            var name = Path.GetFileName(dir);
+            if (string.Equals(name, "en", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "en-US", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "Assets", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "dump", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "runtimes", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories);
+            if (files.Length > 0 && files.All(f =>
+                f.EndsWith(".mui", StringComparison.OrdinalIgnoreCase) ||
+                f.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase)))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="PruneNonEnglishWinAppSdkMuis" AfterTargets="Publish" Condition="Exists('$(PublishDir)')">
+    <PruneNonEnglishLocaleDirs PublishDirectory="$(PublishDir)" />
   </Target>
 
 </Project>

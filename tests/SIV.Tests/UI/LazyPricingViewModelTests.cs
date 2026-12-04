@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Entities;
@@ -99,17 +100,17 @@ public class LazyPricingViewModelTests
 
         // Hover allowed past 120ms dwell fires Immediate request
         vm.RequestHoverPrice(hoverItem);
-        await Task.Delay(200);
+        await WaitUntilAsync(() => pricing.PriorityRequests.Any(r => r.Name == "Hover Skin" && r.Priority == MarketPricePriority.Immediate));
         Assert.Contains(pricing.PriorityRequests, r => r.Name == "Hover Skin" && r.Priority == MarketPricePriority.Immediate);
 
-        // Rate limit state updates banner (allow SynchronizationContext.Post to run)
+        // Rate limit state updates banner (allow async dispatch on loaded CI runners)
         pricing.EmitRateLimit(new RateLimitStatus(true, DateTime.UtcNow.AddSeconds(45), 1, 5000, "Paused"));
-        await Task.Delay(50);
+        await WaitUntilAsync(() => vm.IsRateLimited);
         Assert.True(vm.IsRateLimited);
         Assert.Contains("rate limit", vm.RateLimitBannerMessage, StringComparison.OrdinalIgnoreCase);
 
         pricing.EmitRateLimit(new RateLimitStatus(false, null, 0, 2500, null));
-        await Task.Delay(50);
+        await WaitUntilAsync(() => !vm.IsRateLimited);
         Assert.False(vm.IsRateLimited);
         Assert.Equal(string.Empty, vm.RateLimitBannerMessage);
 
@@ -136,7 +137,7 @@ public class LazyPricingViewModelTests
             new() { Id = 3, Name = "Unlisted Sticker", BaseName = "Sticker", MarketHashName = "Unlisted Sticker", GroupKey = "g2", CanFetchMarketPrice = true }
         };
 
-        var totals = new List<decimal>();
+        var totals = new ConcurrentQueue<decimal>();
         var vm = new CasketDetailViewModel(
             "Vault 1",
             null,
@@ -146,9 +147,7 @@ public class LazyPricingViewModelTests
             settingsService: settings,
             appId: 730,
             casketId: 4242);
-        vm.OnTotalPriceChanged = t => totals.Add(t);
-
-        await Task.Delay(50);
+        vm.OnTotalPriceChanged = t => totals.Enqueue(t);
 
         // Viewport scope uses unique casket:{id} prefix
         vm.UpdateVisibleMarketNames(["Case X"], ["Unlisted Sticker"]);
@@ -158,7 +157,10 @@ public class LazyPricingViewModelTests
         // Live OnPriceFetched updates both items & groups and triggers coalesced OnTotalPriceChanged (150ms)
         pricing.EmitPriceFetched(new PriceResult("Case X", 3.50m, "steam_market", DateTime.UtcNow));
         pricing.EmitPriceFetched(new PriceResult("Unlisted Sticker", null, "steam_market", DateTime.UtcNow, IsUnavailable: true));
-        await Task.Delay(220);
+        await WaitUntilAsync(() =>
+            vm.Groups.First(g => g.MarketHashName == "Case X").TotalPriceUsd == 7.00m
+            && vm.Groups.First(g => g.MarketHashName == "Unlisted Sticker").IsPriceUnavailable
+            && totals.Contains(7.00m));
 
         Assert.Equal(3.50m, vm.Groups.First(g => g.MarketHashName == "Case X").UnitPriceUsd);
         Assert.Equal(7.00m, vm.Groups.First(g => g.MarketHashName == "Case X").TotalPriceUsd);
@@ -167,7 +169,7 @@ public class LazyPricingViewModelTests
 
         // Rate limit banner updates
         pricing.EmitRateLimit(new RateLimitStatus(true, DateTime.UtcNow.AddSeconds(30), 1, 5000, "Cooling down"));
-        await Task.Delay(50);
+        await WaitUntilAsync(() => vm.IsRateLimited);
         Assert.True(vm.IsRateLimited);
 
         // Dispose cancels casket scopes and unsubscribes events
@@ -178,15 +180,22 @@ public class LazyPricingViewModelTests
         Assert.Equal(0, pricing.RateLimitSubscriberCount);
     }
 
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 3000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition() && Environment.TickCount64 < deadline)
+            await Task.Delay(15);
+    }
+
     private sealed class SpyPricingService : IPricingService
     {
         private Action<PriceFetchProgress>? _onProgress;
         private Action<PriceResult>? _onPriceFetched;
         private Action<RateLimitStatus>? _onRateLimit;
 
-        public Dictionary<string, (HashSet<string> Names, MarketPricePriority Priority)> Scopes { get; } = new();
-        public List<string> CancelledScopes { get; } = [];
-        public List<(string Name, MarketPricePriority Priority, bool ForceRefresh)> PriorityRequests { get; } = [];
+        public ConcurrentDictionary<string, (HashSet<string> Names, MarketPricePriority Priority)> Scopes { get; } = new();
+        public ConcurrentQueue<string> CancelledScopes { get; } = new();
+        public ConcurrentQueue<(string Name, MarketPricePriority Priority, bool ForceRefresh)> PriorityRequests { get; } = new();
 
         public RateLimitStatus CurrentRateLimitStatus { get; private set; } = new(false, null, 0, 2500, null);
         public int ProgressSubscriberCount => _onProgress?.GetInvocationList().Length ?? 0;
@@ -234,14 +243,14 @@ public class LazyPricingViewModelTests
 
         public void CancelScope(string scopeId)
         {
-            Scopes.Remove(scopeId);
-            CancelledScopes.Add(scopeId);
+            Scopes.TryRemove(scopeId, out _);
+            CancelledScopes.Enqueue(scopeId);
         }
 
         public Task<PriceResult?> RequestPriorityPriceAsync(
             string marketHashName, MarketPricePriority priority, int appId = 730, bool forceRefresh = false, CancellationToken ct = default)
         {
-            PriorityRequests.Add((marketHashName, priority, forceRefresh));
+            PriorityRequests.Enqueue((marketHashName, priority, forceRefresh));
             return Task.FromResult<PriceResult?>(new PriceResult(marketHashName, 1.23m, "steam_market", DateTime.UtcNow));
         }
 

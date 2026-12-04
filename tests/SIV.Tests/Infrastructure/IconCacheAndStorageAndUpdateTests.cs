@@ -88,9 +88,10 @@ public class IconCacheAndStorageAndUpdateTests : IDisposable
         cache.QueueForCaching(badMagicUrl);
 
         string? downloadedPath = null;
-        for (var i = 0; i < 40 && downloadedPath is null; i++)
+        var deadline = Environment.TickCount64 + 3000;
+        while (downloadedPath is null && Environment.TickCount64 < deadline)
         {
-            await Task.Delay(25);
+            await Task.Delay(15);
             downloadedPath = cache.GetCachedPath(downloadUrl);
         }
 

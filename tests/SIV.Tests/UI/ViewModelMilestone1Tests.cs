@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Entities;
@@ -87,7 +88,7 @@ public class ViewModelMilestone1Tests
             new() { Id = 3, Name = "Skin B", BaseName = "AK-47", MarketHashName = "Skin B", GroupKey = "g2", CanFetchMarketPrice = true }
         };
 
-        var reportedTotals = new List<decimal>();
+        var reportedTotals = new ConcurrentQueue<decimal>();
         using var vm = new CasketDetailViewModel(
             "My Vault",
             "Desc",
@@ -95,10 +96,10 @@ public class ViewModelMilestone1Tests
             nav,
             pricingService: pricing,
             appId: 730);
-        vm.OnTotalPriceChanged = total => reportedTotals.Add(total);
+        vm.OnTotalPriceChanged = total => reportedTotals.Enqueue(total);
 
-        // Wait briefly for initial fire-and-forget cache load
-        await Task.Delay(80);
+        // Wait for initial fire-and-forget cache load
+        await WaitUntilAsync(() => vm.PriceSummary.TotalValue == 14.00m);
 
         // Verify shared instances between Groups (default IsGrouped=true) and Items (IsGrouped=false)
         var groupCaseA = vm.Groups.First(g => g.MarketHashName == "Case A").Items.First(i => i.Id == 1);
@@ -111,13 +112,20 @@ public class ViewModelMilestone1Tests
 
         // Filtering by "Case" narrows displayed PriceSummary to 4.00,
         // but OnTotalPriceChanged MUST still report unfiltered 14.00!
-        reportedTotals.Clear();
+        while (reportedTotals.TryDequeue(out _)) { }
         vm.SearchText = "Case";
-        await Task.Delay(200);
+        await WaitUntilAsync(() => vm.PriceSummary.TotalValue == 4.00m && !reportedTotals.IsEmpty);
 
         Assert.Equal(4.00m, vm.PriceSummary.TotalValue);
         Assert.NotEmpty(reportedTotals);
         Assert.All(reportedTotals, total => Assert.Equal(14.00m, total));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 3000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMs;
+        while (!condition() && Environment.TickCount64 < deadline)
+            await Task.Delay(15);
     }
 
     [Fact]

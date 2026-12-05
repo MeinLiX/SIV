@@ -2,6 +2,7 @@ using Microsoft.Extensions.Logging;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Games;
+using SIV.Infrastructure.Http;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
@@ -11,8 +12,6 @@ namespace SIV.Infrastructure.Pricing;
 public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
 {
     private const long MaxPriceOverviewResponseBytes = 256 * 1024;
-    private const string UserAgent =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0";
 
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
@@ -21,6 +20,20 @@ public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
     private readonly uint _appId;
 
     public string SourceName => "steam_market";
+
+    public SteamMarketPriceProvider(
+        SivHttpClientFactory httpFactory,
+        ISteamMarketRateLimiter rateLimiter,
+        IGameDefinition gameDefinition,
+        ILogger<SteamMarketPriceProvider> logger)
+        : this(
+            (httpFactory ?? throw new ArgumentNullException(nameof(httpFactory))).SteamMarketClient,
+            ownsHttpClient: false,
+            rateLimiter,
+            (gameDefinition ?? throw new ArgumentNullException(nameof(gameDefinition))).AppId,
+            logger)
+    {
+    }
 
     public SteamMarketPriceProvider(
         ISteamMarketRateLimiter rateLimiter,
@@ -46,11 +59,11 @@ public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
         uint appId,
         ILogger<SteamMarketPriceProvider> logger)
     {
-        _http = httpClient;
+        _http = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _ownsHttpClient = ownsHttpClient;
-        _rateLimiter = rateLimiter;
+        _rateLimiter = rateLimiter ?? throw new ArgumentNullException(nameof(rateLimiter));
         _appId = appId;
-        _logger = logger;
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
 
     public async Task<IReadOnlyList<PriceResult>> GetPricesAsync(IReadOnlyList<string> marketHashNames, CancellationToken ct = default)
@@ -188,44 +201,16 @@ public sealed class SteamMarketPriceProvider : IPriceProvider, IDisposable
     }
 
     private static HttpClient CreateDedicatedHttpClient()
-    {
-        var handler = new SocketsHttpHandler
-        {
-            UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.All,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            MaxConnectionsPerServer = 2
-        };
-
-        var client = new HttpClient(handler)
-        {
-            Timeout = TimeSpan.FromSeconds(15),
-            DefaultRequestVersion = HttpVersion.Version20,
-            DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrHigher
-        };
-        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", UserAgent);
-        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
-        return client;
-    }
+        => SivHttpClientFactory.CreateClient(
+            allowAutoRedirect: true,
+            userAgent: SivHttpClientFactory.BrowserUserAgent,
+            timeout: TimeSpan.FromSeconds(15),
+            maxConnectionsPerServer: 2,
+            preferHttp2: true,
+            acceptLanguage: "en-US,en;q=0.9");
 
     internal static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
-    {
-        var retryAfter = response.Headers.RetryAfter;
-        if (retryAfter is null)
-            return null;
-
-        if (retryAfter.Delta is { } delta && delta > TimeSpan.Zero)
-            return delta;
-
-        if (retryAfter.Date is { } date)
-        {
-            var diff = date - DateTimeOffset.UtcNow;
-            if (diff > TimeSpan.Zero)
-                return diff;
-        }
-
-        return null;
-    }
+        => RetryAfterParser.Parse(response);
 
     private static bool TryParseJsonFailure(string body)
     {

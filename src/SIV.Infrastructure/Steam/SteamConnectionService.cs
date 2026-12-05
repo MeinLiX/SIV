@@ -10,21 +10,70 @@ public sealed class SteamConnectionService : IDisposable
     private readonly SteamFriends _steamFriends;
     private readonly SteamGameCoordinator _gameCoordinator;
     private readonly object _lifecycleLock = new();
+
     private CancellationTokenSource? _callbackCts;
     private Task? _callbackTask;
+    private int _callbackThreadId;
     private bool _disposed;
+
+    private volatile bool _isConnected;
+    private volatile bool _isLoggedIn;
+    private volatile SteamID? _steamId;
+    private volatile bool _isPlayingBlocked;
+    private long _blockingAppId = -1;
+    private volatile string? _personaName;
+    private volatile byte[]? _avatarHash;
 
     public SteamClient Client => _client;
     public SteamUser User => _steamUser;
     public SteamGameCoordinator GameCoordinator => _gameCoordinator;
     public CallbackManager CallbackManager => _callbackManager;
-    public bool IsConnected { get; private set; }
-    public bool IsLoggedIn { get; private set; }
-    public SteamID? SteamId { get; private set; }
-    public bool IsPlayingBlocked { get; private set; }
-    public uint? BlockingAppId { get; private set; }
-    public string? PersonaName { get; private set; }
-    public byte[]? AvatarHash { get; private set; }
+
+    public bool IsConnected
+    {
+        get => _isConnected;
+        private set => _isConnected = value;
+    }
+
+    public bool IsLoggedIn
+    {
+        get => _isLoggedIn;
+        private set => _isLoggedIn = value;
+    }
+
+    public SteamID? SteamId
+    {
+        get => _steamId;
+        private set => _steamId = value;
+    }
+
+    public bool IsPlayingBlocked
+    {
+        get => _isPlayingBlocked;
+        private set => _isPlayingBlocked = value;
+    }
+
+    public uint? BlockingAppId
+    {
+        get
+        {
+            var raw = Interlocked.Read(ref _blockingAppId);
+            return raw >= 0 ? (uint)raw : null;
+        }
+        private set => Interlocked.Exchange(ref _blockingAppId, value.HasValue ? value.Value : -1L);
+    }
+
+    public string? PersonaName
+    {
+        get => _personaName;
+        private set => _personaName = value;
+    }
+
+    public byte[]? AvatarHash
+    {
+        get => _avatarHash;
+        private set => _avatarHash = value;
+    }
 
     public event Action? Connected;
     public event Action<EResult>? Disconnected;
@@ -75,9 +124,11 @@ public sealed class SteamConnectionService : IDisposable
     public void Stop()
     {
         CancellationTokenSource? ctsToDispose;
+        Task? taskToWait;
         lock (_lifecycleLock)
         {
             ctsToDispose = _callbackCts;
+            taskToWait = _callbackTask;
             _callbackCts = null;
             _callbackTask = null;
         }
@@ -85,6 +136,17 @@ public sealed class SteamConnectionService : IDisposable
         try
         {
             ctsToDispose?.Cancel();
+            if (taskToWait is not null
+                && Environment.CurrentManagedThreadId != Volatile.Read(ref _callbackThreadId))
+            {
+                try
+                {
+                    taskToWait.Wait(TimeSpan.FromSeconds(2));
+                }
+                catch
+                {
+                }
+            }
         }
         finally
         {
@@ -95,34 +157,53 @@ public sealed class SteamConnectionService : IDisposable
 
         if (IsConnected || IsLoggedIn || SteamId is not null)
         {
-            IsConnected = false;
-            IsLoggedIn = false;
-            SteamId = null;
-            IsPlayingBlocked = false;
-            BlockingAppId = null;
-            PersonaName = null;
-            AvatarHash = null;
+            ResetSessionState();
             Disconnected?.Invoke(EResult.OK);
         }
     }
 
+    internal void RaiseDisconnectedForTest(EResult result)
+    {
+        ResetSessionState();
+        Disconnected?.Invoke(result);
+    }
+
     private void RunCallbacks(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        Volatile.Write(ref _callbackThreadId, Environment.CurrentManagedThreadId);
+        try
         {
-            try
+            while (!ct.IsCancellationRequested)
             {
-                _callbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(100));
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch
-            {
-                // Keep callback pump alive on unexpected handler exceptions.
+                try
+                {
+                    _callbackManager.RunWaitCallbacks(TimeSpan.FromMilliseconds(100));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch
+                {
+                    // Keep callback pump alive on unexpected handler exceptions.
+                }
             }
         }
+        finally
+        {
+            Volatile.Write(ref _callbackThreadId, 0);
+        }
+    }
+
+    private void ResetSessionState()
+    {
+        IsConnected = false;
+        IsLoggedIn = false;
+        SteamId = null;
+        IsPlayingBlocked = false;
+        BlockingAppId = null;
+        PersonaName = null;
+        AvatarHash = null;
     }
 
     private void OnConnected(SteamClient.ConnectedCallback cb)
@@ -135,13 +216,7 @@ public sealed class SteamConnectionService : IDisposable
     {
         if (!IsConnected && !IsLoggedIn && SteamId is null) return;
 
-        IsConnected = false;
-        IsLoggedIn = false;
-        SteamId = null;
-        IsPlayingBlocked = false;
-        BlockingAppId = null;
-        PersonaName = null;
-        AvatarHash = null;
+        ResetSessionState();
         Disconnected?.Invoke(EResult.NoConnection);
     }
 
@@ -196,12 +271,16 @@ public sealed class SteamConnectionService : IDisposable
         }
 
         cts?.Cancel();
-        try
+        if (task is not null
+            && Environment.CurrentManagedThreadId != Volatile.Read(ref _callbackThreadId))
         {
-            task?.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
+            try
+            {
+                task.Wait(TimeSpan.FromSeconds(2));
+            }
+            catch
+            {
+            }
         }
         cts?.Dispose();
         _client.Disconnect();

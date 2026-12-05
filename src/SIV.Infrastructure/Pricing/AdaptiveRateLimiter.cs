@@ -3,12 +3,13 @@ using SIV.Application.Interfaces;
 
 namespace SIV.Infrastructure.Pricing;
 
-public sealed class AdaptiveRateLimiter : ISteamMarketRateLimiter
+public sealed class AdaptiveRateLimiter : ISteamMarketRateLimiter, IDisposable
 {
     private static readonly int[] CooldownStepsSeconds = [30, 60, 180, 300];
     private static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(30);
 
     private readonly object _gate = new();
+    private readonly ISettingsService? _settings;
     private readonly int _decreaseStepMs;
     private readonly double _jitterFraction;
     private readonly Func<DateTime> _utcNow;
@@ -22,15 +23,18 @@ public sealed class AdaptiveRateLimiter : ISteamMarketRateLimiter
     private DateTime _blockedUntilUtc = DateTime.MinValue;
     private int _consecutiveThrottles;
     private bool _isRateLimited;
+    private int _disposed;
 
     public event Action<RateLimitStatus>? OnRateLimitStateChanged;
 
     public AdaptiveRateLimiter(ISettingsService settings)
         : this(
-            initialDelayMs: Math.Clamp(settings.PriceRequestDelayMs, 500, 15000),
-            minDelayMs: Math.Clamp(settings.PriceRequestDelayMs, 500, 15000),
-            maxDelayMs: 30000)
+            initialDelayMs: Math.Clamp((settings ?? throw new ArgumentNullException(nameof(settings))).PriceRequestDelayMs, 200, 30000),
+            minDelayMs: Math.Clamp(settings.PriceRequestDelayMs, 200, 30000),
+            maxDelayMs: Math.Max(30000, Math.Clamp(settings.PriceRequestDelayMs, 200, 30000) * 2))
     {
+        _settings = settings;
+        _settings.SettingsChanged += OnSettingsChanged;
     }
 
     public AdaptiveRateLimiter(
@@ -43,9 +47,9 @@ public sealed class AdaptiveRateLimiter : ISteamMarketRateLimiter
         Func<double>? nextRandom = null,
         Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
-        _utcNow = utcNow ?? (() => DateTime.UtcNow);
-        _nextRandom = nextRandom ?? (() => Random.Shared.NextDouble());
-        _delayAsync = delayAsync ?? ((ts, token) => Task.Delay(ts, token));
+        _utcNow = utcNow ?? (static () => DateTime.UtcNow);
+        _nextRandom = nextRandom ?? (static () => Random.Shared.NextDouble());
+        _delayAsync = delayAsync ?? (static (ts, token) => Task.Delay(ts, token));
         _minDelayMs = Math.Max(1, minDelayMs);
         _maxDelayMs = Math.Max(_minDelayMs, maxDelayMs);
         _decreaseStepMs = Math.Max(1, decreaseStepMs);
@@ -223,6 +227,15 @@ public sealed class AdaptiveRateLimiter : ISteamMarketRateLimiter
             _currentDelayMs = Math.Min(_maxDelayMs, _currentDelayMs + _decreaseStepMs * 2);
     }
 
+    private void OnSettingsChanged()
+    {
+        if (_settings is null || Volatile.Read(ref _disposed) != 0)
+            return;
+
+        var configuredDelay = Math.Clamp(_settings.PriceRequestDelayMs, 200, 30000);
+        Configure(configuredDelay, configuredDelay, Math.Max(30000, configuredDelay * 2));
+    }
+
     private RateLimitStatus BuildStatusLocked(bool isRateLimited, DateTime? cooldownUntilUtc)
     {
         string? message = null;
@@ -242,13 +255,29 @@ public sealed class AdaptiveRateLimiter : ISteamMarketRateLimiter
 
     private void NotifyStateChanged(RateLimitStatus status)
     {
-        try
+        var handlers = OnRateLimitStateChanged;
+        if (handlers is null)
+            return;
+
+        foreach (var handler in handlers.GetInvocationList())
         {
-            OnRateLimitStateChanged?.Invoke(status);
+            try
+            {
+                ((Action<RateLimitStatus>)handler)(status);
+            }
+            catch
+            {
+                // Never let a UI subscriber exception break rate-limiter state transitions.
+            }
         }
-        catch
-        {
-            // Never let a UI subscriber exception break rate-limiter state transitions.
-        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        if (_settings is not null)
+            _settings.SettingsChanged -= OnSettingsChanged;
     }
 }

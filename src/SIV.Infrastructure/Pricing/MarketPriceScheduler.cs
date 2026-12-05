@@ -1,31 +1,19 @@
 using Microsoft.Extensions.Logging;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
-using SIV.Domain.Entities;
-using System.Collections.Concurrent;
 using System.Net;
-using System.Threading.Channels;
 
 namespace SIV.Infrastructure.Pricing;
 
 /// <summary>
-/// Dynamic, priority-driven lazy price scheduler with L1 memory cache, L2 SQLite SWR cache,
-/// negative caching for unlisted items, in-flight deduplication, scope-based cancellation/deprioritization,
-/// and batched SQLite write persistence.
+/// Dynamic, priority-driven lazy price scheduler with bounded L1 memory cache, L2 SQLite SWR cache,
+/// negative caching for unlisted items, in-flight deduplication, per-item cancellation propagation,
+/// scope-based deprioritization, live settings updates, and batched SQLite write persistence.
 /// </summary>
 public sealed class MarketPriceScheduler : IDisposable
 {
-    private static readonly TimeSpan StaleTtl = TimeSpan.FromDays(7);
-    private static readonly TimeSpan NegativeTtl = TimeSpan.FromHours(12);
-    private static readonly TimeSpan WriteFlushInterval = TimeSpan.FromMilliseconds(500);
-    private const int WriteBatchMaxSize = 20;
-
-    private sealed record CachedEntry(
-        string MarketHashName,
-        decimal? PriceUsd,
-        string Source,
-        DateTime UpdatedAtUtc,
-        bool IsUnavailable);
+    private const int MaxWorkerConcurrency = 4;
+    private const int MaxRateLimitRetries = 6;
 
     private sealed class PendingItem
     {
@@ -33,9 +21,12 @@ public sealed class MarketPriceScheduler : IDisposable
         public uint AppId { get; set; }
         public bool ForceRefresh { get; set; }
         public bool InFlight { get; set; }
+        public bool WaitingRetryDelay { get; set; }
         public bool DemotedForRetry { get; set; }
         public int RetryCount { get; set; }
+        public int RateLimitRetryCount { get; set; }
         public long Sequence { get; init; }
+        public CancellationTokenSource? InFlightCts { get; set; }
         public MarketPricePriority? DirectPriority { get; set; }
         public Dictionary<string, MarketPricePriority> ScopePriorities { get; } = new(StringComparer.Ordinal);
         public List<TaskCompletionSource<PriceResult?>> Waiters { get; } = [];
@@ -59,14 +50,14 @@ public sealed class MarketPriceScheduler : IDisposable
         public bool HasInterest => ScopePriorities.Count > 0 || Waiters.Count > 0;
     }
 
-    private readonly IPriceRepository _repo;
     private readonly IPriceProvider _priceProvider;
     private readonly ISettingsService _settings;
-    private readonly CsgoTraderPriceFeed? _bulkFeed;
     private readonly ILogger _logger;
     private readonly Func<DateTime> _utcNow;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly PriceWriteBuffer _writeBuffer;
+    private readonly PriceCacheStore _cache;
 
-    private readonly ConcurrentDictionary<string, CachedEntry> _l1Cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _queueLock = new();
     private readonly Dictionary<string, PendingItem> _pendingByName = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<string>> _scopeMembers = new(StringComparer.Ordinal);
@@ -74,12 +65,11 @@ public sealed class MarketPriceScheduler : IDisposable
     private readonly SemaphoreSlim _workAvailable = new(0);
     private long _sequenceCounter;
 
-    private readonly Channel<Price> _writeChannel = Channel.CreateUnbounded<Price>(
-        new UnboundedChannelOptions { SingleReader = false, SingleWriter = false });
     private readonly CancellationTokenSource _disposeCts = new();
-    private readonly Task _writeFlusherTask;
     private readonly object _workerStartLock = new();
-    private List<Task>? _workerTasks;
+    private readonly List<(int Slot, Task Task)> _workers = [];
+    private bool _workersStarted;
+    private int _targetWorkerCount;
     private int _disposed;
 
     public event Action<PriceResult>? OnPriceResolved;
@@ -90,16 +80,20 @@ public sealed class MarketPriceScheduler : IDisposable
         ISettingsService settings,
         ILogger logger,
         CsgoTraderPriceFeed? bulkFeed = null,
-        Func<DateTime>? utcNow = null)
+        Func<DateTime>? utcNow = null,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
-        _repo = repo;
-        _priceProvider = priceProvider;
-        _settings = settings;
-        _bulkFeed = bulkFeed;
-        _logger = logger;
-        _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        _priceProvider = priceProvider ?? throw new ArgumentNullException(nameof(priceProvider));
+        _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+        _utcNow = utcNow ?? (static () => DateTime.UtcNow);
+        _delayAsync = delayAsync ?? (static (ts, token) => Task.Delay(ts, token));
 
-        _writeFlusherTask = Task.Run(RunWriteFlusherAsync);
+        _writeBuffer = new PriceWriteBuffer(repo, logger);
+        _cache = new PriceCacheStore(repo, settings, bulkFeed, _writeBuffer, _utcNow);
+        _targetWorkerCount = Math.Clamp(_settings.PriceMaxConcurrency, 1, MaxWorkerConcurrency);
+
+        _settings.SettingsChanged += HandleSettingsChanged;
     }
 
     public int PendingCount
@@ -107,158 +101,36 @@ public sealed class MarketPriceScheduler : IDisposable
         get { lock (_queueLock) return _pendingByName.Count; }
     }
 
-    private TimeSpan FreshTtl => TimeSpan.FromHours(Math.Max(1, _settings.PriceCacheDurationHours));
+    public int TargetWorkerCount => Volatile.Read(ref _targetWorkerCount);
+
+    /// <summary>Clears the in-memory L1 price cache and discards any buffered unwritten SQLite rows.</summary>
+    public void ClearCache() => _cache.Clear();
 
     /// <summary>
     /// Fast batch lookup across L1 memory, L2 SQLite, and (if loaded &amp; enabled) CSGOTrader bulk feed.
     /// Returns both fresh and stale (within StaleTtl) prices immediately; fresh negative-cached items are
     /// included with <see cref="PriceResult.IsUnavailable"/> = true so callers avoid re-requesting them.
     /// </summary>
-    public async Task<IReadOnlyDictionary<string, PriceResult>> GetCachedPricesAsync(
+    public Task<IReadOnlyDictionary<string, PriceResult>> GetCachedPricesAsync(
         IEnumerable<string> marketHashNames,
         int appId = CsgoTraderPriceFeed.Cs2AppId,
         bool includeStale = true,
         CancellationToken ct = default)
-    {
-        var distinct = marketHashNames
-            .Where(n => !string.IsNullOrWhiteSpace(n))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        var results = new Dictionary<string, PriceResult>(StringComparer.OrdinalIgnoreCase);
-        if (distinct.Count == 0)
-            return results;
-
-        var now = _utcNow();
-        var missingFromL1 = new List<string>();
-
-        foreach (var name in distinct)
-        {
-            if (_l1Cache.TryGetValue(name, out var entry))
-            {
-                if (TryBuildCachedResult(entry, now, includeStale, out var res))
-                    results[name] = res;
-            }
-            else
-            {
-                missingFromL1.Add(name);
-            }
-        }
-
-        if (missingFromL1.Count > 0)
-        {
-            var dbRows = await _repo.GetPricesByNamesAsync(missingFromL1, ct).ConfigureAwait(false);
-            foreach (var row in dbRows)
-            {
-                var entry = new CachedEntry(
-                    row.MarketHashName,
-                    row.IsUnavailable ? null : row.PriceUSD,
-                    row.Source,
-                    DateTime.SpecifyKind(row.UpdatedAt, DateTimeKind.Utc),
-                    row.IsUnavailable);
-
-                _l1Cache[row.MarketHashName] = entry;
-                if (TryBuildCachedResult(entry, now, includeStale, out var res))
-                    results[row.MarketHashName] = res;
-            }
-
-            // Fill remaining misses from CSGOTrader bulk feed if loaded & enabled for CS2.
-            if (appId == CsgoTraderPriceFeed.Cs2AppId && _settings.UseBulkPriceFeed && _bulkFeed is { IsLoaded: true })
-            {
-                foreach (var name in missingFromL1)
-                {
-                    if (results.ContainsKey(name))
-                        continue;
-
-                    if (_bulkFeed.TryGetPrice(name, out var bulkPrice, out var updatedAt))
-                    {
-                        var entry = new CachedEntry(name, bulkPrice, CsgoTraderPriceFeed.SourceName, updatedAt, false);
-                        _l1Cache.TryAdd(name, entry);
-                        EnqueueDbWrite(name, bulkPrice, CsgoTraderPriceFeed.SourceName, (uint)appId, updatedAt, false);
-                        results[name] = new PriceResult(name, bulkPrice, CsgoTraderPriceFeed.SourceName, updatedAt, FromCache: true);
-                    }
-                }
-            }
-        }
-
-        return results;
-    }
+        => _cache.GetCachedPricesAsync(marketHashNames, appId, includeStale, ct);
 
     /// <summary>
     /// Ensures CSGOTrader bulk prices are downloaded/cached for CS2 and populates L1 + batched SQLite
     /// for any matching target items that lack a fresher live Steam Market price.
     /// </summary>
-    public async Task<int> EnsureBulkPricesLoadedAsync(
+    public Task<int> EnsureBulkPricesLoadedAsync(
         int appId = CsgoTraderPriceFeed.Cs2AppId,
         IEnumerable<string>? targetMarketHashNames = null,
         CancellationToken ct = default)
-    {
-        if (appId != CsgoTraderPriceFeed.Cs2AppId || !_settings.UseBulkPriceFeed || _bulkFeed is null)
-            return 0;
-
-        var loaded = await _bulkFeed.EnsureLoadedAsync(ct).ConfigureAwait(false);
-        if (!loaded)
-            return 0;
-
-        if (targetMarketHashNames is null)
-            return _bulkFeed.ItemCount;
-
-        var targets = targetMarketHashNames
-            .Where(n => !string.IsNullOrWhiteSpace(n))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (targets.Count == 0)
-            return 0;
-
-        // Fetch existing DB entries in one chunked query so we never overwrite fresher live steam_market prices.
-        var existingDb = await _repo.GetPricesByNamesAsync(targets, ct).ConfigureAwait(false);
-        var existingMap = new Dictionary<string, Price>(existingDb.Count, StringComparer.OrdinalIgnoreCase);
-        foreach (var row in existingDb)
-            existingMap[row.MarketHashName] = row;
-
-        var now = _utcNow();
-        var freshTtl = FreshTtl;
-        var applied = 0;
-
-        foreach (var name in targets)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            if (!_bulkFeed.TryGetPrice(name, out var bulkPrice, out var bulkUpdatedAt))
-                continue;
-
-            // Skip if L1 or L2 already has a fresh live steam_market price.
-            if (_l1Cache.TryGetValue(name, out var l1)
-                && !l1.IsUnavailable
-                && string.Equals(l1.Source, _priceProvider.SourceName, StringComparison.OrdinalIgnoreCase)
-                && (now - l1.UpdatedAtUtc) < freshTtl)
-            {
-                continue;
-            }
-
-            if (existingMap.TryGetValue(name, out var dbRow)
-                && !dbRow.IsUnavailable
-                && string.Equals(dbRow.Source, _priceProvider.SourceName, StringComparison.OrdinalIgnoreCase)
-                && (now - DateTime.SpecifyKind(dbRow.UpdatedAt, DateTimeKind.Utc)) < freshTtl)
-            {
-                continue;
-            }
-
-            var entry = new CachedEntry(name, bulkPrice, CsgoTraderPriceFeed.SourceName, bulkUpdatedAt, false);
-            _l1Cache[name] = entry;
-            EnqueueDbWrite(name, bulkPrice, CsgoTraderPriceFeed.SourceName, (uint)appId, bulkUpdatedAt, false);
-            applied++;
-
-            NotifyResolved(new PriceResult(name, bulkPrice, CsgoTraderPriceFeed.SourceName, bulkUpdatedAt, FromCache: true));
-        }
-
-        return applied;
-    }
+        => _cache.EnsureBulkPricesLoadedAsync(appId, targetMarketHashNames, _priceProvider.SourceName, NotifyResolved, ct);
 
     /// <summary>
     /// Updates the set of items requested by a UI scope (e.g. "inventory:visible", "casket:123:visible").
-    /// Items removed from this scope are immediately dropped if no other scope or waiter needs them;
+    /// Items removed from this scope are immediately dropped (or canceled if in-flight) when no other scope or waiter needs them;
     /// newly added or higher-priority items are scheduled or promoted in the priority queue.
     /// </summary>
     public void UpdateScope(
@@ -279,6 +151,7 @@ public sealed class MarketPriceScheduler : IDisposable
 
         var now = _utcNow();
         var enqueuedAny = false;
+        List<CancellationTokenSource>? toCancel = null;
 
         lock (_queueLock)
         {
@@ -292,8 +165,7 @@ public sealed class MarketPriceScheduler : IDisposable
                     if (_pendingByName.TryGetValue(oldName, out var oldItem))
                     {
                         oldItem.ScopePriorities.Remove(scopeId);
-                        if (!oldItem.InFlight && !oldItem.HasInterest)
-                            _pendingByName.Remove(oldName);
+                        CleanupOrCancelIfNoInterestLocked(oldItem, ref toCancel);
                     }
                 }
             }
@@ -301,44 +173,49 @@ public sealed class MarketPriceScheduler : IDisposable
             if (newSet.Count == 0)
             {
                 _scopeMembers.Remove(scopeId);
-                return;
+                CompactHeapIfBloatedLocked();
             }
-
-            _scopeMembers[scopeId] = newSet;
-
-            foreach (var name in newSet)
+            else
             {
-                // Fast L1 skip for fresh prices and fresh negative cache entries.
-                if (_l1Cache.TryGetValue(name, out var cached) && IsFreshEntry(cached, now))
-                    continue;
+                _scopeMembers[scopeId] = newSet;
 
-                if (_pendingByName.TryGetValue(name, out var existing))
+                foreach (var name in newSet)
                 {
-                    var oldPriority = existing.EffectivePriority;
-                    existing.ScopePriorities[scopeId] = priority;
-                    var newPriority = existing.EffectivePriority;
-                    if (!existing.InFlight && newPriority < oldPriority)
+                    if (_cache.IsFreshInL1(name, now))
+                        continue;
+
+                    if (_pendingByName.TryGetValue(name, out var existing))
                     {
-                        _heap.Enqueue((name, newPriority), ((int)newPriority, existing.Sequence));
+                        var oldPriority = existing.EffectivePriority;
+                        existing.ScopePriorities[scopeId] = priority;
+                        var newPriority = existing.EffectivePriority;
+                        if (!existing.InFlight && !existing.WaitingRetryDelay && newPriority < oldPriority)
+                        {
+                            _heap.Enqueue((name, newPriority), ((int)newPriority, existing.Sequence));
+                            enqueuedAny = true;
+                        }
+                    }
+                    else
+                    {
+                        var seq = Interlocked.Increment(ref _sequenceCounter);
+                        var item = new PendingItem
+                        {
+                            MarketHashName = name,
+                            AppId = (uint)appId,
+                            Sequence = seq
+                        };
+                        item.ScopePriorities[scopeId] = priority;
+                        _pendingByName[name] = item;
+                        _heap.Enqueue((name, priority), ((int)priority, seq));
                         enqueuedAny = true;
                     }
                 }
-                else
-                {
-                    var seq = Interlocked.Increment(ref _sequenceCounter);
-                    var item = new PendingItem
-                    {
-                        MarketHashName = name,
-                        AppId = (uint)appId,
-                        Sequence = seq
-                    };
-                    item.ScopePriorities[scopeId] = priority;
-                    _pendingByName[name] = item;
-                    _heap.Enqueue((name, priority), ((int)priority, seq));
-                    enqueuedAny = true;
-                }
+
+                CompactHeapIfBloatedLocked();
             }
         }
+
+        CancelSafe(toCancel);
 
         if (enqueuedAny)
         {
@@ -352,6 +229,8 @@ public sealed class MarketPriceScheduler : IDisposable
         if (string.IsNullOrWhiteSpace(scopeId))
             return;
 
+        List<CancellationTokenSource>? toCancel = null;
+
         lock (_queueLock)
         {
             if (!_scopeMembers.Remove(scopeId, out var previousSet))
@@ -362,11 +241,14 @@ public sealed class MarketPriceScheduler : IDisposable
                 if (_pendingByName.TryGetValue(name, out var item))
                 {
                     item.ScopePriorities.Remove(scopeId);
-                    if (!item.InFlight && !item.HasInterest)
-                        _pendingByName.Remove(name);
+                    CleanupOrCancelIfNoInterestLocked(item, ref toCancel);
                 }
             }
+
+            CompactHeapIfBloatedLocked();
         }
+
+        CancelSafe(toCancel);
     }
 
     /// <summary>
@@ -396,7 +278,7 @@ public sealed class MarketPriceScheduler : IDisposable
 
         if (!forceRefresh && !skipCacheCheck)
         {
-            var cached = await GetCachedPricesAsync([marketHashName], appId, includeStale: false, ct)
+            var cached = await _cache.GetCachedPricesAsync([marketHashName], appId, includeStale: false, ct)
                 .ConfigureAwait(false);
             if (cached.TryGetValue(marketHashName, out var hit))
                 return hit;
@@ -414,12 +296,19 @@ public sealed class MarketPriceScheduler : IDisposable
                 if (forceRefresh)
                     existing.ForceRefresh = true;
                 if (priority == MarketPricePriority.Immediate)
+                {
                     existing.DemotedForRetry = false;
+                    if (existing.WaitingRetryDelay)
+                    {
+                        existing.WaitingRetryDelay = false;
+                        signalWorker = true;
+                    }
+                }
                 if (!existing.DirectPriority.HasValue || priority < existing.DirectPriority.Value)
                     existing.DirectPriority = priority;
 
                 var newPriority = existing.EffectivePriority;
-                if (!existing.InFlight && newPriority < oldPriority)
+                if (!existing.InFlight && !existing.WaitingRetryDelay && (newPriority < oldPriority || signalWorker))
                 {
                     _heap.Enqueue((marketHashName, newPriority), ((int)newPriority, existing.Sequence));
                     signalWorker = true;
@@ -454,6 +343,7 @@ public sealed class MarketPriceScheduler : IDisposable
 
         using var reg = ct.Register(() =>
         {
+            List<CancellationTokenSource>? toCancel = null;
             lock (_queueLock)
             {
                 if (_pendingByName.TryGetValue(marketHashName, out var pending))
@@ -461,10 +351,10 @@ public sealed class MarketPriceScheduler : IDisposable
                     pending.Waiters.Remove(tcs);
                     if (pending.Waiters.Count == 0)
                         pending.DirectPriority = null;
-                    if (!pending.InFlight && !pending.HasInterest)
-                        _pendingByName.Remove(marketHashName);
+                    CleanupOrCancelIfNoInterestLocked(pending, ref toCancel);
                 }
             }
+            CancelSafe(toCancel);
             tcs.TrySetCanceled(ct);
         });
 
@@ -472,45 +362,74 @@ public sealed class MarketPriceScheduler : IDisposable
     }
 
     /// <summary>Flushes any buffered SQLite writes immediately (useful on shutdown and in tests).</summary>
-    public async Task FlushPendingWritesAsync(CancellationToken ct = default)
-    {
-        var batch = new List<Price>();
-        while (_writeChannel.Reader.TryRead(out var item))
-            batch.Add(item);
+    public Task FlushPendingWritesAsync(CancellationToken ct = default)
+        => _writeBuffer.FlushAsync(ct);
 
-        if (batch.Count > 0)
-            await _repo.UpsertPricesAsync(batch, ct).ConfigureAwait(false);
+    private void HandleSettingsChanged()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        var desired = Math.Clamp(_settings.PriceMaxConcurrency, 1, MaxWorkerConcurrency);
+        Volatile.Write(ref _targetWorkerCount, desired);
+
+        lock (_workerStartLock)
+        {
+            if (_workersStarted)
+                SpawnMissingWorkersLocked(desired);
+        }
+
+        // Wake idle workers so any excess worker slot above desired can exit cleanly.
+        TrySignalWork();
     }
 
     private void EnsureWorkersStarted()
     {
-        if (_workerTasks is not null)
+        if (Volatile.Read(ref _disposed) != 0)
             return;
 
         lock (_workerStartLock)
         {
-            if (_workerTasks is not null)
+            if (Volatile.Read(ref _disposed) != 0)
                 return;
 
-            var workerCount = Math.Clamp(_settings.PriceMaxConcurrency, 1, 4);
-            _workerTasks = new List<Task>(workerCount);
-            for (var i = 0; i < workerCount; i++)
-                _workerTasks.Add(Task.Run(RunWorkerAsync));
+            _workersStarted = true;
+            var desired = Math.Clamp(_settings.PriceMaxConcurrency, 1, MaxWorkerConcurrency);
+            Volatile.Write(ref _targetWorkerCount, desired);
+            SpawnMissingWorkersLocked(desired);
         }
     }
 
-    private async Task RunWorkerAsync()
+    private void SpawnMissingWorkersLocked(int desiredCount)
     {
-        var ct = _disposeCts.Token;
+        // Prune already-completed workers first.
+        _workers.RemoveAll(static w => w.Task.IsCompleted);
 
-        while (!ct.IsCancellationRequested)
+        var occupiedSlots = new HashSet<int>();
+        foreach (var (slot, _) in _workers)
+            occupiedSlots.Add(slot);
+
+        var shutdownCt = _disposeCts.Token;
+        for (var slot = 0; slot < desiredCount; slot++)
         {
-            PendingItem? workItem = TryDequeueNext();
-            if (workItem is null)
+            if (occupiedSlots.Contains(slot))
+                continue;
+
+            var capturedSlot = slot;
+            _workers.Add((capturedSlot, Task.Run(() => RunWorkerAsync(capturedSlot, shutdownCt))));
+        }
+    }
+
+    private async Task RunWorkerAsync(int workerSlot, CancellationToken shutdownCt)
+    {
+        while (!shutdownCt.IsCancellationRequested && workerSlot < Volatile.Read(ref _targetWorkerCount))
+        {
+            var dequeued = TryDequeueNext(shutdownCt);
+            if (dequeued is null)
             {
                 try
                 {
-                    await _workAvailable.WaitAsync(ct).ConfigureAwait(false);
+                    await _workAvailable.WaitAsync(shutdownCt).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -519,11 +438,11 @@ public sealed class MarketPriceScheduler : IDisposable
                 continue;
             }
 
-            await ProcessWorkItemAsync(workItem, ct).ConfigureAwait(false);
+            await ProcessWorkItemAsync(dequeued.Value.Item, dequeued.Value.ItemToken, shutdownCt).ConfigureAwait(false);
         }
     }
 
-    private PendingItem? TryDequeueNext()
+    private (PendingItem Item, CancellationToken ItemToken)? TryDequeueNext(CancellationToken shutdownCt)
     {
         lock (_queueLock)
         {
@@ -532,7 +451,7 @@ public sealed class MarketPriceScheduler : IDisposable
                 if (!_pendingByName.TryGetValue(entry.Name, out var item))
                     continue;
 
-                if (item.InFlight)
+                if (item.InFlight || item.WaitingRetryDelay)
                     continue;
 
                 if (!item.HasInterest)
@@ -554,32 +473,49 @@ public sealed class MarketPriceScheduler : IDisposable
                     continue;
 
                 item.InFlight = true;
-                return item;
+                item.InFlightCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
+                return (item, item.InFlightCts.Token);
             }
         }
 
         return null;
     }
 
-    private async Task ProcessWorkItemAsync(PendingItem item, CancellationToken ct)
+    private async Task ProcessWorkItemAsync(PendingItem item, CancellationToken itemCt, CancellationToken shutdownCt)
     {
         var name = item.MarketHashName;
 
         try
         {
+            bool initialForceRefresh;
+            lock (_queueLock)
+                initialForceRefresh = item.ForceRefresh;
+
             // Double-check cache (L1 + L2 + bulk feed) before hitting Steam Market HTTP.
-            if (!item.ForceRefresh)
+            if (!initialForceRefresh)
             {
-                var cached = await GetCachedPricesAsync([name], (int)item.AppId, includeStale: false, ct)
+                var cached = await _cache.GetCachedPricesAsync([name], (int)item.AppId, includeStale: false, itemCt)
                     .ConfigureAwait(false);
                 if (cached.TryGetValue(name, out var hit))
                 {
-                    CompleteItem(item, hit, notifyEvent: false);
-                    return;
+                    // Re-check under lock in case a concurrent caller upgraded ForceRefresh while cache lookup ran.
+                    bool upgradedToForceRefresh;
+                    bool hasScopeInterest;
+                    lock (_queueLock)
+                    {
+                        upgradedToForceRefresh = item.ForceRefresh;
+                        hasScopeInterest = item.ScopePriorities.Count > 0;
+                    }
+
+                    if (!upgradedToForceRefresh)
+                    {
+                        CompleteItem(item, hit, notifyEvent: hasScopeInterest);
+                        return;
+                    }
                 }
             }
 
-            var results = await _priceProvider.GetPricesAsync([name], ct).ConfigureAwait(false);
+            var results = await _priceProvider.GetPricesAsync([name], itemCt).ConfigureAwait(false);
             var result = results.FirstOrDefault();
             var now = _utcNow();
 
@@ -587,8 +523,7 @@ public sealed class MarketPriceScheduler : IDisposable
             {
                 var source = result.Source ?? _priceProvider.SourceName;
                 var resolved = result with { Source = source, UpdatedAt = now, FromCache = false, IsUnavailable = false, IsStale = false };
-                _l1Cache[name] = new CachedEntry(name, price, source, now, IsUnavailable: false);
-                EnqueueDbWrite(name, price, source, item.AppId, now, isUnavailable: false);
+                _cache.StoreLivePrice(name, price, source, item.AppId, now);
                 CompleteItem(item, resolved, notifyEvent: true);
                 return;
             }
@@ -597,8 +532,7 @@ public sealed class MarketPriceScheduler : IDisposable
             {
                 var source = result.Source ?? _priceProvider.SourceName;
                 var unavailable = result with { PriceUSD = null, Source = source, UpdatedAt = now, FromCache = false, IsUnavailable = true, IsStale = false };
-                _l1Cache[name] = new CachedEntry(name, null, source, now, IsUnavailable: true);
-                EnqueueDbWrite(name, 0m, source, item.AppId, now, isUnavailable: true);
+                _cache.StoreUnavailable(name, source, item.AppId, now);
                 CompleteItem(item, unavailable, notifyEvent: true);
                 return;
             }
@@ -606,9 +540,31 @@ public sealed class MarketPriceScheduler : IDisposable
             // Transient failure (network / 502 / HTML) — retry up to configured limit at lower priority.
             RequeueOrFail(item, isRateLimit: false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (shutdownCt.IsCancellationRequested)
         {
             CompleteItem(item, null, notifyEvent: false);
+        }
+        catch (OperationCanceledException) when (itemCt.IsCancellationRequested)
+        {
+            // All callers/scopes dropped interest while in-flight; check if new interest arrived concurrently.
+            var requeued = false;
+            lock (_queueLock)
+            {
+                item.InFlight = false;
+                if (!item.HasInterest)
+                {
+                    _pendingByName.Remove(name);
+                }
+                else
+                {
+                    var priority = item.EffectivePriority;
+                    _heap.Enqueue((name, priority), ((int)priority, item.Sequence));
+                    requeued = true;
+                }
+            }
+
+            if (requeued)
+                TrySignalWork();
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
         {
@@ -620,12 +576,24 @@ public sealed class MarketPriceScheduler : IDisposable
             _logger.LogDebug(ex, "Transient error fetching price for '{Name}'", name);
             RequeueOrFail(item, isRateLimit: false);
         }
+        finally
+        {
+            CancellationTokenSource? ctsToDispose;
+            lock (_queueLock)
+            {
+                ctsToDispose = item.InFlightCts;
+                item.InFlightCts = null;
+            }
+            ctsToDispose?.Dispose();
+        }
     }
 
     private void RequeueOrFail(PendingItem item, bool isRateLimit)
     {
         var maxRetries = Math.Max(1, _settings.PriceMaxConsecutiveFailures);
-        var requeued = false;
+        var retryDelaySeconds = Math.Clamp(_settings.PriceRetryDelaySeconds, 0, 120);
+        var requeueImmediately = false;
+        var scheduleDelayedRequeue = false;
         List<TaskCompletionSource<PriceResult?>>? waitersToFail = null;
 
         lock (_queueLock)
@@ -638,16 +606,31 @@ public sealed class MarketPriceScheduler : IDisposable
                 return;
             }
 
-            if (!isRateLimit)
+            if (isRateLimit)
+                item.RateLimitRetryCount++;
+            else
                 item.RetryCount++;
 
-            if (isRateLimit || item.RetryCount < maxRetries)
+            var shouldRequeue = isRateLimit
+                ? item.RateLimitRetryCount < MaxRateLimitRetries
+                : item.RetryCount < maxRetries;
+
+            if (shouldRequeue)
             {
                 if (!isRateLimit)
                     item.DemotedForRetry = true;
-                var priority = item.EffectivePriority;
-                _heap.Enqueue((item.MarketHashName, priority), ((int)priority, item.Sequence));
-                requeued = true;
+
+                if (isRateLimit || retryDelaySeconds <= 0)
+                {
+                    var priority = item.EffectivePriority;
+                    _heap.Enqueue((item.MarketHashName, priority), ((int)priority, item.Sequence));
+                    requeueImmediately = true;
+                }
+                else
+                {
+                    item.WaitingRetryDelay = true;
+                    scheduleDelayedRequeue = true;
+                }
             }
             else
             {
@@ -657,9 +640,13 @@ public sealed class MarketPriceScheduler : IDisposable
             }
         }
 
-        if (requeued)
+        if (requeueImmediately)
         {
             TrySignalWork();
+        }
+        else if (scheduleDelayedRequeue)
+        {
+            ScheduleDelayedRequeue(item, TimeSpan.FromSeconds(retryDelaySeconds));
         }
         else if (waitersToFail is not null)
         {
@@ -668,12 +655,62 @@ public sealed class MarketPriceScheduler : IDisposable
         }
     }
 
+    private void ScheduleDelayedRequeue(PendingItem item, TimeSpan delay)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        CancellationToken ct;
+        try
+        {
+            ct = _disposeCts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _delayAsync(delay, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            var requeued = false;
+            lock (_queueLock)
+            {
+                if (!item.WaitingRetryDelay)
+                    return;
+
+                item.WaitingRetryDelay = false;
+                if (_pendingByName.TryGetValue(item.MarketHashName, out var current)
+                    && ReferenceEquals(current, item)
+                    && !item.InFlight
+                    && item.HasInterest)
+                {
+                    var priority = item.EffectivePriority;
+                    _heap.Enqueue((item.MarketHashName, priority), ((int)priority, item.Sequence));
+                    requeued = true;
+                }
+            }
+
+            if (requeued)
+                TrySignalWork();
+        });
+    }
+
     private void CompleteItem(PendingItem item, PriceResult? result, bool notifyEvent)
     {
         List<TaskCompletionSource<PriceResult?>> waiters;
         lock (_queueLock)
         {
             item.InFlight = false;
+            item.WaitingRetryDelay = false;
             _pendingByName.Remove(item.MarketHashName);
             waiters = [.. item.Waiters];
             item.Waiters.Clear();
@@ -686,154 +723,72 @@ public sealed class MarketPriceScheduler : IDisposable
             NotifyResolved(result);
     }
 
-    private bool TryBuildCachedResult(CachedEntry entry, DateTime now, bool includeStale, out PriceResult result)
+    private void CleanupOrCancelIfNoInterestLocked(PendingItem item, ref List<CancellationTokenSource>? toCancel)
     {
-        var age = now - entry.UpdatedAtUtc;
+        if (item.HasInterest)
+            return;
 
-        if (entry.IsUnavailable)
+        if (!item.InFlight)
         {
-            if (age < NegativeTtl)
+            item.WaitingRetryDelay = false;
+            _pendingByName.Remove(item.MarketHashName);
+        }
+        else if (item.InFlightCts is { } inflightCts)
+        {
+            toCancel ??= [];
+            toCancel.Add(inflightCts);
+        }
+    }
+
+    private void CompactHeapIfBloatedLocked()
+    {
+        if (_heap.Count <= 64 || _heap.Count <= _pendingByName.Count * 4)
+            return;
+
+        _heap.Clear();
+        foreach (var pending in _pendingByName.Values)
+        {
+            if (!pending.InFlight && !pending.WaitingRetryDelay && pending.HasInterest)
             {
-                result = new PriceResult(
-                    entry.MarketHashName,
-                    null,
-                    entry.Source,
-                    entry.UpdatedAtUtc,
-                    FromCache: true,
-                    IsUnavailable: true,
-                    IsStale: false);
-                return true;
-            }
-
-            result = default!;
-            return false;
-        }
-
-        if (age < FreshTtl)
-        {
-            result = new PriceResult(
-                entry.MarketHashName,
-                entry.PriceUsd,
-                entry.Source,
-                entry.UpdatedAtUtc,
-                FromCache: true,
-                IsUnavailable: false,
-                IsStale: false);
-            return true;
-        }
-
-        if (includeStale && age < StaleTtl)
-        {
-            result = new PriceResult(
-                entry.MarketHashName,
-                entry.PriceUsd,
-                entry.Source,
-                entry.UpdatedAtUtc,
-                FromCache: true,
-                IsUnavailable: false,
-                IsStale: true);
-            return true;
-        }
-
-        result = default!;
-        return false;
-    }
-
-    private bool IsFreshEntry(CachedEntry entry, DateTime now)
-    {
-        var age = now - entry.UpdatedAtUtc;
-        return entry.IsUnavailable ? age < NegativeTtl : age < FreshTtl;
-    }
-
-    private void EnqueueDbWrite(string name, decimal priceUsd, string source, uint appId, DateTime updatedAtUtc, bool isUnavailable)
-    {
-        var encoded = Uri.EscapeDataString(name);
-        var url = string.Equals(source, CsgoTraderPriceFeed.SourceName, StringComparison.OrdinalIgnoreCase)
-            ? CsgoTraderPriceFeed.FeedUrl
-            : $"https://steamcommunity.com/market/priceoverview/?appid={appId}&currency=1&country=US&market_hash_name={encoded}";
-
-        _writeChannel.Writer.TryWrite(new Price
-        {
-            MarketHashName = name,
-            PriceUSD = priceUsd,
-            Source = source,
-            RequestUrl = url,
-            UpdatedAt = updatedAtUtc,
-            IsUnavailable = isUnavailable
-        });
-    }
-
-    private async Task RunWriteFlusherAsync()
-    {
-        var ct = _disposeCts.Token;
-        var batch = new List<Price>(WriteBatchMaxSize);
-
-        try
-        {
-            while (await _writeChannel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
-            {
-                batch.Clear();
-                while (batch.Count < WriteBatchMaxSize && _writeChannel.Reader.TryRead(out var item))
-                    batch.Add(item);
-
-                if (batch.Count < WriteBatchMaxSize)
-                {
-                    try
-                    {
-                        await Task.Delay(WriteFlushInterval, ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // Flush remaining items before exiting.
-                    }
-
-                    while (batch.Count < WriteBatchMaxSize && _writeChannel.Reader.TryRead(out var more))
-                        batch.Add(more);
-                }
-
-                if (batch.Count > 0)
-                {
-                    try
-                    {
-                        await _repo.UpsertPricesAsync(batch, CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to flush {Count} buffered price writes to SQLite", batch.Count);
-                    }
-                }
+                var priority = pending.EffectivePriority;
+                _heap.Enqueue((pending.MarketHashName, priority), ((int)priority, pending.Sequence));
             }
         }
-        catch (OperationCanceledException)
-        {
-            // Drain any remaining writes on disposal.
-            batch.Clear();
-            while (_writeChannel.Reader.TryRead(out var leftover))
-                batch.Add(leftover);
+    }
 
-            if (batch.Count > 0)
+    private static void CancelSafe(List<CancellationTokenSource>? ctsList)
+    {
+        if (ctsList is null)
+            return;
+
+        foreach (var cts in ctsList)
+        {
+            try
             {
-                try
-                {
-                    await _repo.UpsertPricesAsync(batch, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch
-                {
-                    // Best-effort flush during shutdown.
-                }
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }
 
     private void NotifyResolved(PriceResult result)
     {
-        try
+        var handlers = OnPriceResolved;
+        if (handlers is null)
+            return;
+
+        foreach (var handler in handlers.GetInvocationList())
         {
-            OnPriceResolved?.Invoke(result);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "OnPriceResolved subscriber threw for '{Name}'", result.MarketHashName);
+            try
+            {
+                ((Action<PriceResult>)handler)(result);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "OnPriceResolved subscriber threw for '{Name}'", result.MarketHashName);
+            }
         }
     }
 
@@ -856,44 +811,45 @@ public sealed class MarketPriceScheduler : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        _writeChannel.Writer.TryComplete();
+
+        _settings.SettingsChanged -= HandleSettingsChanged;
         _disposeCts.Cancel();
 
         List<TaskCompletionSource<PriceResult?>> pendingWaiters = [];
+        List<CancellationTokenSource> inFlightCts = [];
         lock (_queueLock)
         {
             foreach (var item in _pendingByName.Values)
+            {
                 pendingWaiters.AddRange(item.Waiters);
+                if (item.InFlightCts is not null)
+                    inFlightCts.Add(item.InFlightCts);
+            }
             _pendingByName.Clear();
             _scopeMembers.Clear();
             _heap.Clear();
         }
+
+        CancelSafe(inFlightCts);
+
         foreach (var waiter in pendingWaiters)
             waiter.TrySetCanceled();
 
-        List<Task>? workers;
+        List<Task> workerTasks;
         lock (_workerStartLock)
-            workers = _workerTasks;
+            workerTasks = _workers.Select(static w => w.Task).ToList();
 
         try
         {
-            if (workers is { Count: > 0 })
-                Task.WhenAll(workers).Wait(TimeSpan.FromSeconds(2));
+            if (workerTasks.Count > 0)
+                Task.WhenAll(workerTasks).Wait(TimeSpan.FromSeconds(2));
         }
         catch
         {
             // Ignore worker shutdown cancellation/timeout errors.
         }
 
-        try
-        {
-            _writeFlusherTask.Wait(TimeSpan.FromSeconds(2));
-        }
-        catch
-        {
-            // Ignore shutdown wait errors.
-        }
-
+        _writeBuffer.Dispose();
         _disposeCts.Dispose();
         _workAvailable.Dispose();
     }

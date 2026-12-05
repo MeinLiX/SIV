@@ -15,6 +15,7 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
     private readonly List<IGameDefinition> _games;
     private readonly Dictionary<uint, IGCService> _cache = new();
     private readonly object _cacheLock = new();
+    private int _disposed;
 
     public IReadOnlyList<IGameDefinition> SupportedGames => _games;
 
@@ -40,21 +41,24 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
 
     private void ResetAll()
     {
-        List<IGCService> toDisconnect;
+        List<IGCService> toCleanup;
         lock (_cacheLock)
         {
             if (_cache.Count == 0)
                 return;
 
-            toDisconnect = _cache.Values.ToList();
+            toCleanup = _cache.Values.ToList();
             _cache.Clear();
         }
 
-        foreach (var gc in toDisconnect)
+        foreach (var gc in toCleanup)
         {
             try
             {
-                _ = gc.DisconnectAsync();
+                if (gc is IDisposable disposable)
+                    disposable.Dispose();
+                else
+                    _ = gc.DisconnectAsync();
             }
             catch
             {
@@ -66,6 +70,8 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
     {
         lock (_cacheLock)
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
             if (_cache.TryGetValue(game.AppId, out var existing))
                 return existing;
 
@@ -87,6 +93,9 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         _connection.Disconnected -= OnDisconnected;
         ResetAll();
     }

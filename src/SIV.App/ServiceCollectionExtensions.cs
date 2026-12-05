@@ -83,8 +83,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IGCServiceFactory, GCServiceFactory>();
         services.AddSingleton<IInventoryService, InventoryService>();
 
-        services.AddSingleton<ISteamMarketRateLimiter>(sp =>
-            new AdaptiveRateLimiter(sp.GetRequiredService<ISettingsService>()));
+        services.AddSingleton<ISteamMarketRateLimiter, AdaptiveRateLimiter>();
         services.AddSingleton<CsgoTraderPriceFeed>(sp =>
             new CsgoTraderPriceFeed(
                 sp.GetRequiredService<IAppPaths>(),

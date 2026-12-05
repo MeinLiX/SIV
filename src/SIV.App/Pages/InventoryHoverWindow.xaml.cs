@@ -1,8 +1,10 @@
-using Microsoft.UI.Windowing;
-using Microsoft.UI.Xaml;
-using SIV.UI.ViewModels;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media;
+using SIV.App.Converters;
+using SIV.UI.ViewModels;
 using Windows.Foundation;
 using Windows.Graphics;
 using WinRT.Interop;
@@ -11,14 +13,14 @@ namespace SIV.App.Pages;
 
 public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChanged
 {
-    private const int WindowOuterWidthPadding = 10;
-    private const int WindowOuterHeightPadding = 16;
+    private const double WindowOuterWidthPadding = 10;
+    private const double WindowOuterHeightPadding = 16;
     private const double PreviewChromeHeight = 32;
     private const double CollectionMinWidth = 156;
     private const double CollectionMaxWidth = 760;
     private const double PreviewWidth = 400;
-    private const int PreviewMinHeight = 470;
-    private const int CollectionMinHeight = 88;
+    private const double PreviewMinHeight = 470;
+    private const double CollectionMinHeight = 88;
     private const double StickerColumnWidth = 120;
     private const double OriginColumnWidth = 140;
     private const double ContainerDropColumnWidth = 172;
@@ -27,16 +29,38 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
     private const double ContainerDropCardHeight = 188;
     private const double CollectionChromeWidth = 30;
     private const double CollectionHeaderHeight = 58;
+    private static readonly HexStringToBrushConverter BrushConverter = new();
+    private static readonly StringToImageSourceConverter ImageConverter = new();
+
     private readonly nint _hwnd;
     private readonly AppWindow _appWindow;
     private readonly InventoryHoverWindowMode _mode;
     private Action<ElementTheme>? _themeChangedHandler;
-    private double _maxAvailableHeight = 720;
+    private double _maxAvailableHeightDip = 720;
 
     public event EventHandler<bool>? HoverStateChanged;
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public InventoryItemViewModel? Item { get; private set; }
+
+    public static Visibility ToVis(bool value)
+        => value ? Visibility.Visible : Visibility.Collapsed;
+
+    public static Visibility ToNonEmptyVis(string? value)
+        => string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
+
+    public static Visibility ToEmptyVis(string? value)
+        => string.IsNullOrEmpty(value) ? Visibility.Visible : Visibility.Collapsed;
+
+    public static Brush? ToBrush(string? hex)
+        => string.IsNullOrWhiteSpace(hex)
+            ? null
+            : BrushConverter.Convert(hex, typeof(Brush), null!, string.Empty) as Brush;
+
+    public static ImageSource? ToImage(string? url, int decodeWidth)
+        => string.IsNullOrWhiteSpace(url)
+            ? null
+            : ImageConverter.Convert(url, typeof(ImageSource), decodeWidth, string.Empty) as ImageSource;
 
     public InventoryHoverWindow(InventoryHoverWindowMode mode)
     {
@@ -45,7 +69,6 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         _mode = mode;
         _hwnd = WindowNative.GetWindowHandle(this);
         _appWindow = AppWindow;
-        RootHitTarget.DataContext = this;
 
         ConfigureWindowChrome();
         ConfigureMode();
@@ -58,7 +81,8 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         RootHitTarget.PointerEntered += (_, _) => HoverStateChanged?.Invoke(this, true);
         RootHitTarget.PointerExited += (_, _) => HoverStateChanged?.Invoke(this, false);
 
-        Activate();
+        // Initialize desktop XAML content without activating or stealing focus from MainWindow.
+        NativeWindowMethods.ShowWindow(_hwnd, NativeWindowMethods.SW_SHOWNOACTIVATE);
         _appWindow.Hide();
     }
 
@@ -72,22 +96,24 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         }
     }
 
-    public void SetItem(InventoryItemViewModel item)
+    public void SetItem(InventoryItemViewModel item, bool forceRefresh = false)
     {
         if (ReferenceEquals(Item, item))
         {
-            UpdateCollectionContent();
+            UpdateCollectionContent(forceReset: forceRefresh);
             return;
         }
 
         Item = item;
         OnPropertyChanged(nameof(Item));
-        UpdateCollectionContent();
+        Bindings.Update();
+        UpdateCollectionContent(forceReset: false);
     }
 
     public void ShowAt(int x, int y)
     {
-        ShowAt(x, y, MeasureWindowSize());
+        var scale = NativeWindowMethods.GetScaleFactor(_hwnd);
+        ShowAt(x, y, MeasureWindowSize(scale));
     }
 
     public void ShowAt(int x, int y, SizeInt32 size)
@@ -101,15 +127,19 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         _appWindow.Hide();
     }
 
-    public void SetAvailableHeight(int availableHeight)
+    public void SetAvailableHeight(double availableHeightDip)
     {
-        _maxAvailableHeight = Math.Max(
+        _maxAvailableHeightDip = Math.Max(
             _mode == InventoryHoverWindowMode.Preview ? PreviewMinHeight : CollectionMinHeight,
-            availableHeight);
+            availableHeightDip);
     }
 
-    public SizeInt32 MeasureWindowSize()
+    public SizeInt32 MeasureWindowSize(double rasterizationScale = 0)
     {
+        var scale = rasterizationScale > 0 ? rasterizationScale : NativeWindowMethods.GetScaleFactor(_hwnd);
+        if (scale <= 0)
+            scale = 1.0;
+
         FrameworkElement visibleRoot = _mode == InventoryHoverWindowMode.Preview ? PreviewRoot : CollectionRoot;
         var widthConstraint = _mode == InventoryHoverWindowMode.Preview
             ? PreviewWidth
@@ -124,7 +154,7 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
             PreviewContent.UpdateLayout();
 
             var desiredContentHeight = Math.Ceiling(PreviewContent.DesiredSize.Height);
-            var maxWindowHeight = Math.Max(PreviewMinHeight, _maxAvailableHeight);
+            var maxWindowHeight = Math.Max(PreviewMinHeight, _maxAvailableHeightDip);
             var maxViewportHeight = Math.Max(0, maxWindowHeight - PreviewChromeHeight);
             var viewportHeight = Math.Min(desiredContentHeight, maxViewportHeight);
             var desiredWindowHeight = Math.Clamp(viewportHeight + PreviewChromeHeight, PreviewMinHeight, maxWindowHeight);
@@ -140,13 +170,16 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
 
         var measuredWidth = visibleRoot.ActualWidth > 0 ? visibleRoot.ActualWidth : visibleRoot.DesiredSize.Width;
         var measuredHeight = visibleRoot.ActualHeight > 0 ? visibleRoot.ActualHeight : visibleRoot.DesiredSize.Height;
-        var width = Math.Max(
-            _mode == InventoryHoverWindowMode.Preview ? (int)PreviewWidth : (int)Math.Ceiling(widthConstraint),
-            (int)Math.Ceiling(measuredWidth));
-        var height = Math.Max(
-            _mode == InventoryHoverWindowMode.Preview ? PreviewMinHeight : (int)Math.Ceiling(CollectionRoot.Height),
-            (int)Math.Ceiling(measuredHeight));
-        return new SizeInt32(width + WindowOuterWidthPadding, height + WindowOuterHeightPadding);
+        var widthDip = Math.Max(
+            _mode == InventoryHoverWindowMode.Preview ? PreviewWidth : Math.Ceiling(widthConstraint),
+            Math.Ceiling(measuredWidth));
+        var heightDip = Math.Max(
+            _mode == InventoryHoverWindowMode.Preview ? PreviewMinHeight : Math.Ceiling(CollectionRoot.Height),
+            Math.Ceiling(measuredHeight));
+
+        return new SizeInt32(
+            (int)Math.Ceiling((widthDip + WindowOuterWidthPadding) * scale),
+            (int)Math.Ceiling((heightDip + WindowOuterHeightPadding) * scale));
     }
 
     private void ConfigureWindowChrome()
@@ -185,32 +218,37 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
         }
     }
 
-    private void UpdateCollectionContent()
+    private void UpdateCollectionContent(bool forceReset)
     {
         if (Item is null || _mode == InventoryHoverWindowMode.Preview)
             return;
 
-        var maxViewportHeight = Math.Max(80, Math.Min(_maxAvailableHeight - CollectionHeaderHeight, _mode == InventoryHoverWindowMode.Applied ? 300 : 360));
+        if (forceReset)
+            CollectionItemsControl.ItemsSource = null;
+
+        var maxViewportHeight = Math.Max(
+            80,
+            Math.Min(_maxAvailableHeightDip - CollectionHeaderHeight, _mode == InventoryHoverWindowMode.Applied ? 300 : 360));
 
         if (_mode == InventoryHoverWindowMode.Applied)
         {
             CollectionCountText.Text = Item.StickerCards.Count.ToString();
-            CollectionItemsControl.ItemsSource = Item.StickerCards;
             CollectionItemsControl.ItemTemplate = (DataTemplate)RootHitTarget.Resources["InventoryStickerCardTemplate"];
+            CollectionItemsControl.ItemsSource = Item.StickerCards;
             UpdateCollectionLayout(Item.StickerCards.Count, StickerColumnWidth, StickerCardHeight, maxViewportHeight, 4);
         }
         else if (_mode == InventoryHoverWindowMode.Origins)
         {
             CollectionCountText.Text = Item.Origins.Count.ToString();
-            CollectionItemsControl.ItemsSource = Item.Origins;
             CollectionItemsControl.ItemTemplate = (DataTemplate)RootHitTarget.Resources["InventoryOriginCardTemplate"];
+            CollectionItemsControl.ItemsSource = Item.Origins;
             UpdateCollectionLayout(Item.Origins.Count, OriginColumnWidth, OriginCardHeight, maxViewportHeight, 5);
         }
         else
         {
             CollectionCountText.Text = Item.ContainerDrops.Count.ToString();
-            CollectionItemsControl.ItemsSource = Item.ContainerDrops;
             CollectionItemsControl.ItemTemplate = (DataTemplate)RootHitTarget.Resources["InventoryContainerDropTemplate"];
+            CollectionItemsControl.ItemsSource = Item.ContainerDrops;
             UpdateCollectionLayout(Item.ContainerDrops.Count, ContainerDropColumnWidth, ContainerDropCardHeight, maxViewportHeight, 4);
         }
     }

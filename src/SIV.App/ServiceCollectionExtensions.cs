@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Serilog;
 using SIV.App.Converters;
+using SIV.App.Services;
 using SIV.Application.Interfaces;
 using SIV.Domain.Games;
 using SIV.Infrastructure.Cache;
@@ -97,6 +98,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ICacheManagementService, CacheManagementService>();
 
         services.AddSingleton<INavigationService, NavigationService>();
+        services.AddSingleton<ICasketWindowService, CasketWindowService>();
 
         services.AddSingleton<IUpdateService, GitHubUpdateService>();
 

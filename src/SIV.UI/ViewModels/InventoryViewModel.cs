@@ -14,6 +14,7 @@ public partial class InventoryViewModel : PricedInventoryViewModelBase
     private readonly INavigationService _navigation;
     private readonly uint _appId;
     private readonly Dictionary<ulong, decimal> _knownCasketTotals = [];
+    private ICasketWindowService? _casketWindowService;
     private bool _shouldAutoLoadOnActivate;
 
     private IReadOnlyList<InventoryItem> _allItems = [];
@@ -57,15 +58,23 @@ public partial class InventoryViewModel : PricedInventoryViewModelBase
         INavigationService navigation,
         ISettingsService settingsService,
         uint appId,
-        bool autoLoadOnActivate = false)
+        bool autoLoadOnActivate = false,
+        ICasketWindowService? casketWindowService = null)
         : base(pricingService, settingsService, scopePrefix: "inventory", initialIsGrouped: false)
     {
         _gcFactory = gcFactory;
         _navigation = navigation;
         _appId = appId;
         _shouldAutoLoadOnActivate = autoLoadOnActivate;
+        _casketWindowService = casketWindowService;
 
         pricingService.OnProgressChanged += OnPricingProgress;
+    }
+
+    public void AttachCasketWindowService(ICasketWindowService casketWindowService)
+    {
+        ArgumentNullException.ThrowIfNull(casketWindowService);
+        _casketWindowService = casketWindowService;
     }
 
     partial void OnHideNonMarketableChanged(bool value) => ApplyFilter(markAllDirty: true);
@@ -178,12 +187,15 @@ public partial class InventoryViewModel : PricedInventoryViewModelBase
 
         try
         {
+            var casketId = item.Id;
+            if (_casketWindowService?.TryActivateExisting(casketId) == true)
+                return;
+
             var gameDef = _gcFactory.SupportedGames.First(g => g.AppId == _appId);
             var gcService = _gcFactory.Create(gameDef);
             async Task<IReadOnlyList<InventoryItem>> LoadContentsAsync(bool forceRefresh, CancellationToken token)
                 => await gcService.RequestCasketContentsAsync(item.Id, forceRefresh, token);
 
-            var casketId = item.Id;
             var casketLabel = !string.IsNullOrWhiteSpace(item.CustomName)
                 ? item.CustomName
                 : item.Name;
@@ -208,7 +220,11 @@ public partial class InventoryViewModel : PricedInventoryViewModelBase
                 Dispatcher.Post(() => ApplyCasketTotalPrice(casketId, total));
             };
 
-            if (ShowCasketDialog is not null)
+            if (_casketWindowService is not null)
+            {
+                _casketWindowService.OpenCasketWindow(casketId, vm);
+            }
+            else if (ShowCasketDialog is not null)
             {
                 ShowCasketDialog(vm);
                 _ = LoadCasketWindowContentsAsync(vm);
@@ -276,7 +292,8 @@ public partial class InventoryViewModel : PricedInventoryViewModelBase
             group.Name,
             group.Items.ToList(),
             _navigation,
-            OpenCasketItemAsync);
+            OpenCasketItemAsync,
+            _casketWindowService);
         _navigation.NavigateTo(vm);
     }
 
@@ -448,6 +465,7 @@ public partial class InventoryViewModel : PricedInventoryViewModelBase
             if (PricingService is not null)
                 PricingService.OnProgressChanged -= OnPricingProgress;
             ShowCasketDialog = null;
+            _casketWindowService = null;
         }
 
         base.Dispose(disposing);

@@ -38,6 +38,21 @@ public sealed partial class CasketDetailWindow : Window
         OpenWindows.Add(this);
         Closed += CasketDetailWindow_Closed;
         ContentFrame.Navigate(typeof(CasketContentPage), viewModel);
+
+        if (viewModel.TotalItemCount == 0)
+            _ = LoadInitialContentsAsync(viewModel);
+    }
+
+    private static async Task LoadInitialContentsAsync(CasketDetailViewModel vm)
+    {
+        try
+        {
+            await vm.LoadContentsAsync(forceRefresh: false);
+        }
+        catch
+        {
+            // Errors and cancellation are already surfaced on CasketDetailViewModel.
+        }
     }
 
     public static void CloseAll()

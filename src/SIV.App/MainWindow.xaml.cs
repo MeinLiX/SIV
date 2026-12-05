@@ -30,7 +30,7 @@ public sealed partial class MainWindow : Window
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
-        CasketDetailWindow.CloseAll();
+        CloseSecondaryWindows();
         App.Shutdown();
     }
 
@@ -45,14 +45,22 @@ public sealed partial class MainWindow : Window
 
         _viewModel.LoggedOut += () =>
         {
-            DispatcherQueue.TryEnqueue(CasketDetailWindow.CloseAll);
+            DispatcherQueue.TryEnqueue(CloseSecondaryWindows);
         };
 
         _viewModel.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(MainViewModel.CurrentView))
             {
-                NavigateToView(_viewModel.CurrentView);
+                var target = _viewModel.CurrentView;
+                if (DispatcherQueue.HasThreadAccess)
+                {
+                    NavigateToView(target);
+                }
+                else
+                {
+                    DispatcherQueue.TryEnqueue(() => NavigateToView(target));
+                }
                 UpdateToolbar();
             }
             else if (e.PropertyName is nameof(MainViewModel.IsLoggedIn)
@@ -61,11 +69,21 @@ public sealed partial class MainWindow : Window
                      or nameof(MainViewModel.UpdateAvailable)
                      or nameof(MainViewModel.UpdateVersion)
                      or nameof(MainViewModel.CurrentVersion))
+            {
                 UpdateToolbar();
+            }
         };
 
         NavigateToView(_viewModel.CurrentView);
         UpdateToolbar();
+    }
+
+    private static void CloseSecondaryWindows()
+    {
+        if (App.Services?.GetService<ICasketWindowService>() is { } casketWindows)
+            casketWindows.CloseAll();
+        else
+            CasketDetailWindow.CloseAll();
     }
 
     private void NavigateToView(ViewModelBase? vm)
@@ -104,7 +122,7 @@ public sealed partial class MainWindow : Window
             VersionText.Text = string.IsNullOrEmpty(current) ? "" : $"v{current}";
 
             var updateAvailable = _viewModel?.UpdateAvailable ?? false;
-            var showUpdateButton = App.Services.GetRequiredService<ISettingsService>().ShowUpdateButton;
+            var showUpdateButton = _viewModel?.ShowUpdateButton ?? false;
             UpdateButton.Visibility = (updateAvailable && showUpdateButton) ? Visibility.Visible : Visibility.Collapsed;
             if (updateAvailable)
                 UpdateButtonText.Text = $"Update to v{_viewModel?.UpdateVersion}";
@@ -121,7 +139,11 @@ public sealed partial class MainWindow : Window
                     {
                         try
                         {
-                            AvatarImage.Source = new BitmapImage(new System.Uri(avatarUrl));
+                            AvatarImage.Source = new BitmapImage(new System.Uri(avatarUrl))
+                            {
+                                DecodePixelType = DecodePixelType.Logical,
+                                DecodePixelWidth = 32
+                            };
                         }
                         catch
                         {

@@ -32,7 +32,13 @@ internal static class NativeWindowMethods
     private static extern nint CallWindowProc(nint lpPrevWndFunc, nint hWnd, uint msg, nint wParam, nint lParam);
 
     [DllImport("user32.dll")]
-    private static extern int GetDpiForWindow(nint hWnd);
+    internal static extern int GetDpiForWindow(nint hWnd);
+
+    internal static double GetScaleFactor(nint hwnd)
+    {
+        var dpi = GetDpiForWindow(hwnd);
+        return dpi > 0 ? dpi / 96.0 : 1.0;
+    }
 
     private delegate nint WndProcDelegate(nint hWnd, uint msg, nint wParam, nint lParam);
 
@@ -88,12 +94,15 @@ internal static class NativeWindowMethods
         return new PointInt32(point.X, point.Y);
     }
 
-    internal static void SetWindowSize(Window window, int width, int height)
+    internal static void SetWindowSize(Window window, int logicalWidth, int logicalHeight)
     {
         var hwnd = WindowNative.GetWindowHandle(window);
+        var scale = GetScaleFactor(hwnd);
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
-        appWindow.Resize(new SizeInt32(width, height));
+        appWindow.Resize(new SizeInt32(
+            (int)Math.Round(logicalWidth * scale),
+            (int)Math.Round(logicalHeight * scale)));
     }
 
     internal static void ConfigurePresenter(Window window, bool minimizable = false, bool maximizable = false, bool hasBorder = true, bool hasTitleBar = false)

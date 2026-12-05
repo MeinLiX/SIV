@@ -1,35 +1,30 @@
 <Page
     x:Class="SIV.App.Pages.LoginPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:converters="using:SIV.App.Converters">
-
-    <Page.Resources>
-        <converters:BoolToVisibilityConverter x:Key="BoolToVis" />
-        <converters:BoolToVisibilityConverter x:Key="InvertBoolToVis" Invert="True" />
-        <converters:NullToVisibilityConverter x:Key="NullToVis" />
-        <converters:BytesToImageConverter x:Key="BytesToImage" />
-    </Page.Resources>
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto">
         <StackPanel MaxWidth="400" VerticalAlignment="Center" HorizontalAlignment="Center"
                     Spacing="16" Padding="40">
 
-            <StackPanel Spacing="16" Visibility="{x:Bind ViewModel.IsQrMode, Mode=OneWay, Converter={StaticResource InvertBoolToVis}}">
+            <StackPanel Spacing="16" Visibility="{x:Bind ViewModel.IsQrMode, Mode=OneWay, Converter={StaticResource InverseBoolToVis}}">
                 <TextBlock Text="Session expired — please sign in again"
                            Visibility="{x:Bind ViewModel.IsReAuth, Mode=OneWay, Converter={StaticResource BoolToVis}}"
                            Foreground="{ThemeResource SystemFillColorCautionBrush}"
                            HorizontalAlignment="Center" FontSize="13" Margin="0,0,0,4" />
 
                 <TextBox Header="Username" Text="{x:Bind ViewModel.Username, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                         PlaceholderText="Enter your Steam username" />
+                         PlaceholderText="Enter your Steam username"
+                         KeyDown="LoginInput_KeyDown" />
 
                 <PasswordBox Header="Password" Password="{x:Bind ViewModel.Password, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                             PlaceholderText="Enter your password" />
+                             PlaceholderText="Enter your password"
+                             KeyDown="LoginInput_KeyDown" />
 
                 <StackPanel Spacing="8" Visibility="{x:Bind ViewModel.IsTwoFactorRequired, Mode=OneWay, Converter={StaticResource BoolToVis}}">
                     <TextBox Header="Two-Factor Code" Text="{x:Bind ViewModel.TwoFactorCode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                             PlaceholderText="Enter 2FA code" />
+                             PlaceholderText="Enter 2FA code"
+                             KeyDown="LoginInput_KeyDown" />
                 </StackPanel>
 
                 <Button Content="Login" Command="{x:Bind ViewModel.LoginCommand}"

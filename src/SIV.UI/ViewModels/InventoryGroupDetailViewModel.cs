@@ -11,6 +11,7 @@ public partial class InventoryGroupDetailViewModel : ViewModelBase
 {
     private readonly INavigationService _navigation;
     private readonly Func<InventoryItemViewModel, CancellationToken, Task>? _openCasketItemAsync;
+    private readonly ICasketWindowService? _casketWindowService;
 
     [ObservableProperty]
     private string _groupName = string.Empty;
@@ -39,10 +40,12 @@ public partial class InventoryGroupDetailViewModel : ViewModelBase
         string groupName,
         IReadOnlyList<InventoryItemViewModel> existingItems,
         INavigationService navigation,
-        Func<InventoryItemViewModel, CancellationToken, Task>? openCasketItemAsync = null)
+        Func<InventoryItemViewModel, CancellationToken, Task>? openCasketItemAsync = null,
+        ICasketWindowService? casketWindowService = null)
     {
         _navigation = navigation;
         _openCasketItemAsync = openCasketItemAsync;
+        _casketWindowService = casketWindowService;
         GroupName = groupName;
         Items = new ObservableCollection<InventoryItemViewModel>(existingItems);
     }
@@ -50,7 +53,13 @@ public partial class InventoryGroupDetailViewModel : ViewModelBase
     [RelayCommand]
     private async Task OpenCasketItemAsync(InventoryItemViewModel item, CancellationToken ct)
     {
-        if (_openCasketItemAsync is null || !item.IsCasket)
+        if (!item.IsCasket)
+            return;
+
+        if (_casketWindowService?.TryActivateExisting(item.Id) == true)
+            return;
+
+        if (_openCasketItemAsync is null)
             return;
 
         ErrorMessage = null;

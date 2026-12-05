@@ -6,4 +6,8 @@
     <OutputType>Exe</OutputType>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="SIV.Tests" />
+  </ItemGroup>
+
 </Project>

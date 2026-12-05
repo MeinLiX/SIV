@@ -16,6 +16,8 @@
     <ProjectReference Include="..\..\src\SIV.Application\SIV.Application.csproj" />
     <ProjectReference Include="..\..\src\SIV.Infrastructure\SIV.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\SIV.UI\SIV.UI.csproj" />
+    <ProjectReference Include="..\..\src\SIV.Updater\SIV.Updater.csproj" />
+    <ProjectReference Include="..\..\src\SIV.Launcher\SIV.Launcher.csproj" />
   </ItemGroup>
 
 </Project>

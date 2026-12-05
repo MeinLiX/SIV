@@ -5,6 +5,11 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <AssemblyName>SIV</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="SIV.Tests" />
+  </ItemGroup>
 
 </Project>

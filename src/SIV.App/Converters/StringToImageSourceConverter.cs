@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media.Imaging;
 using SIV.Application.Interfaces;
@@ -8,10 +9,20 @@ namespace SIV.App.Converters;
 public sealed class StringToImageSourceConverter : IValueConverter
 {
     private const int MaxCacheEntries = 512;
+    private static readonly object CacheLock = new();
     private static readonly Dictionary<string, LinkedListNode<(string Key, BitmapImage Image)>> LruMap = new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<(string Key, BitmapImage Image)> LruList = new();
 
     internal static IIconCacheService? IconCache { get; set; }
+
+    public static void ClearCache()
+    {
+        lock (CacheLock)
+        {
+            LruMap.Clear();
+            LruList.Clear();
+        }
+    }
 
     public object? Convert(object value, Type targetType, object parameter, string language)
     {
@@ -25,11 +36,14 @@ public sealed class StringToImageSourceConverter : IValueConverter
         var decodeWidth = ResolveDecodePixelWidth(normalized, parameter);
         var cacheKey = decodeWidth > 0 ? $"{normalized}|{decodeWidth}" : normalized;
 
-        if (LruMap.TryGetValue(cacheKey, out var existingNode))
+        lock (CacheLock)
         {
-            LruList.Remove(existingNode);
-            LruList.AddFirst(existingNode);
-            return existingNode.Value.Image;
+            if (LruMap.TryGetValue(cacheKey, out var existingNode))
+            {
+                LruList.Remove(existingNode);
+                LruList.AddFirst(existingNode);
+                return existingNode.Value.Image;
+            }
         }
 
         if (!Uri.TryCreate(normalized, UriKind.Absolute, out var uri)
@@ -49,6 +63,18 @@ public sealed class StringToImageSourceConverter : IValueConverter
             };
             if (decodeWidth > 0)
                 bitmap.DecodePixelWidth = decodeWidth;
+
+            var capturedKey = cacheKey;
+            var capturedUrl = normalized;
+            var usedLocalCache = cachedPath is not null;
+            bitmap.ImageFailed += (sender, _) =>
+            {
+                if (sender is BitmapImage failedBitmap)
+                    EvictIfSame(capturedKey, failedBitmap);
+                if (usedLocalCache)
+                    IconCache?.InvalidateUrl(capturedUrl);
+            };
+
             bitmap.UriSource = sourceUri;
 
             AddToCache(cacheKey, bitmap);
@@ -80,7 +106,7 @@ public sealed class StringToImageSourceConverter : IValueConverter
         if (parameter is int intWidth && intWidth > 0)
             return intWidth;
 
-        if (parameter is string str && int.TryParse(str, out var parsed) && parsed > 0)
+        if (parameter is string str && int.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0)
             return parsed;
 
         if (normalizedUrl.EndsWith("/256x256", StringComparison.OrdinalIgnoreCase))
@@ -91,14 +117,35 @@ public sealed class StringToImageSourceConverter : IValueConverter
 
     private static void AddToCache(string key, BitmapImage image)
     {
-        var node = new LinkedListNode<(string Key, BitmapImage Image)>((key, image));
-        LruList.AddFirst(node);
-        LruMap[key] = node;
-
-        while (LruMap.Count > MaxCacheEntries && LruList.Last is { } oldest)
+        lock (CacheLock)
         {
-            LruList.RemoveLast();
-            LruMap.Remove(oldest.Value.Key);
+            if (LruMap.TryGetValue(key, out var existing))
+            {
+                LruList.Remove(existing);
+                LruMap.Remove(key);
+            }
+
+            var node = new LinkedListNode<(string Key, BitmapImage Image)>((key, image));
+            LruList.AddFirst(node);
+            LruMap[key] = node;
+
+            while (LruMap.Count > MaxCacheEntries && LruList.Last is { } oldest)
+            {
+                LruList.RemoveLast();
+                LruMap.Remove(oldest.Value.Key);
+            }
+        }
+    }
+
+    private static void EvictIfSame(string key, BitmapImage image)
+    {
+        lock (CacheLock)
+        {
+            if (LruMap.TryGetValue(key, out var node) && ReferenceEquals(node.Value.Image, image))
+            {
+                LruList.Remove(node);
+                LruMap.Remove(key);
+            }
         }
     }
 

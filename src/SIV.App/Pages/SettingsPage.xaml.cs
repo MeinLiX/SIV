@@ -1,14 +1,20 @@
+using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
+using SIV.App.Converters;
+using SIV.Application.Interfaces;
+using SIV.Application.Validation;
 using SIV.Domain.Enums;
 using SIV.UI.ViewModels;
-using System.Diagnostics;
 
 namespace SIV.App.Pages;
 
 public sealed partial class SettingsPage : Page
 {
+    private bool _isDialogOpen;
+
     public SettingsViewModel ViewModel { get; private set; } = null!;
 
     public SettingsPage()
@@ -21,7 +27,16 @@ public sealed partial class SettingsPage : Page
         base.OnNavigatedTo(e);
         if (e.Parameter is SettingsViewModel vm)
         {
+            if (ViewModel is not null)
+            {
+                ViewModel.PropertyChanged -= ViewModel_PropertyChanged;
+                ViewModel.OnSaved = null;
+            }
+
             ViewModel = vm;
+            if (App.Services?.GetService<ICacheManagementService>() is { } cacheManagement)
+                ViewModel.AttachCacheManagement(cacheManagement);
+
             ViewModel.PropertyChanged += ViewModel_PropertyChanged;
             ViewModel.OnSaved = ShowPostSaveDialog;
             Bindings.Update();
@@ -44,7 +59,8 @@ public sealed partial class SettingsPage : Page
     {
         if (e.PropertyName == nameof(SettingsViewModel.SelectedThemeIndex))
         {
-            App.ApplyTheme((AppTheme)ViewModel.SelectedThemeIndex);
+            if (Enum.IsDefined((AppTheme)ViewModel.SelectedThemeIndex))
+                App.ApplyTheme((AppTheme)ViewModel.SelectedThemeIndex);
         }
         else if (e.PropertyName == nameof(SettingsViewModel.UpdateInfoSeverity))
         {
@@ -78,37 +94,60 @@ public sealed partial class SettingsPage : Page
         }
     }
 
+    private void ErrorBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        ViewModel?.ClearError();
+    }
+
     private async void ShowPostSaveDialog()
     {
-        if (App.MainWindow is MainWindow mw)
-            mw.UpdateToolbar();
-
-        var dialog = new ContentDialog
+        try
         {
-            Title = "Settings saved",
-            Content = "Would you like to go back or continue editing?",
-            PrimaryButtonText = "Go Back",
-            CloseButtonText = "Stay",
-            DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = this.XamlRoot
-        };
+            if (App.MainWindow is MainWindow mw)
+                mw.UpdateToolbar();
 
-        var result = await dialog.ShowAsync();
-        if (result == ContentDialogResult.Primary)
+            if (ViewModel is not null && !ViewModel.EnableIconCache)
+                StringToImageSourceConverter.ClearCache();
+
+            if (_isDialogOpen || XamlRoot is null)
+                return;
+
+            _isDialogOpen = true;
+            var dialog = new ContentDialog
+            {
+                Title = "Settings saved",
+                Content = "Would you like to go back or continue editing?",
+                PrimaryButtonText = "Go Back",
+                CloseButtonText = "Stay",
+                DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = this.XamlRoot
+            };
+
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && ViewModel is not null)
+            {
+                ViewModel.GoBackCommand.Execute(null);
+            }
+        }
+        catch
         {
-            ViewModel.GoBackCommand.Execute(null);
+            // Prevent unhandled async void exceptions during page teardown or ContentDialog re-entrancy.
+        }
+        finally
+        {
+            _isDialogOpen = false;
         }
     }
 
     private void OpenGitHub_Click(object sender, RoutedEventArgs e)
     {
         var url = ViewModel?.GitHubUrl;
-        if (!TryValidateGitHubRepoUrl(url, out var safeUrl))
+        if (!GitHubRepoUrl.TryNormalize(url, out var safeUrl))
             return;
 
         try
         {
-            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+            using var _ = Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
         }
         catch
         {
@@ -117,8 +156,8 @@ public sealed partial class SettingsPage : Page
 
     private void OpenDataFolder_Click(object sender, RoutedEventArgs e)
     {
-        var appDataPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV");
+        var appDataPath = App.Services?.GetService<IAppPaths>()?.RootDir
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV");
         if (!Directory.Exists(appDataPath))
             return;
 
@@ -130,65 +169,10 @@ public sealed partial class SettingsPage : Page
                 UseShellExecute = false
             };
             startInfo.ArgumentList.Add(appDataPath);
-            Process.Start(startInfo);
+            using var _ = Process.Start(startInfo);
         }
         catch
         {
         }
-    }
-
-    private static bool TryValidateGitHubRepoUrl(string? rawUrl, out string normalizedUrl)
-    {
-        normalizedUrl = string.Empty;
-        if (string.IsNullOrWhiteSpace(rawUrl))
-            return false;
-
-        if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out var uri))
-            return false;
-
-        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
-            || !uri.IsDefaultPort
-            || !string.IsNullOrEmpty(uri.UserInfo)
-            || !string.IsNullOrEmpty(uri.Query)
-            || !string.IsNullOrEmpty(uri.Fragment))
-        {
-            return false;
-        }
-
-        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length != 2)
-            return false;
-
-        var owner = segments[0];
-        var repo = segments[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase)
-            ? segments[1][..^4]
-            : segments[1];
-
-        if (!IsSafeSegment(owner) || !IsSafeSegment(repo))
-            return false;
-
-        normalizedUrl = $"https://github.com/{owner}/{repo}";
-        return true;
-    }
-
-    private static bool IsSafeSegment(string segment)
-    {
-        if (string.IsNullOrEmpty(segment)
-            || segment.Length > 100
-            || segment is "." or ".."
-            || segment.Contains("..", StringComparison.Ordinal)
-            || !char.IsAsciiLetterOrDigit(segment[0]))
-        {
-            return false;
-        }
-
-        foreach (var c in segment)
-        {
-            if (!(char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
-                return false;
-        }
-
-        return true;
     }
 }

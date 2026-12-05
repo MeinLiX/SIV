@@ -1,5 +1,7 @@
+using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Enums;
 using SIV.UI.Services;
@@ -11,6 +13,7 @@ public partial class SettingsViewModel : ViewModelBase
 {
     private readonly ISettingsService _settings;
     private readonly INavigationService _navigation;
+    private ICacheManagementService? _cacheManagement;
 
     [ObservableProperty]
     private int _priceCacheDurationHours;
@@ -48,6 +51,30 @@ public partial class SettingsViewModel : ViewModelBase
     [ObservableProperty]
     private bool _hasChanges;
 
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ClearIconCacheCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ClearPriceCacheCommand))]
+    [NotifyCanExecuteChangedFor(nameof(ClearAllCachesCommand))]
+    [NotifyCanExecuteChangedFor(nameof(RefreshCacheStatsCommand))]
+    private bool _isCacheOperationRunning;
+
+    [ObservableProperty]
+    private string _cacheStatsSummary = "Calculating...";
+
+    [ObservableProperty]
+    private string _iconCacheStatsText = string.Empty;
+
+    [ObservableProperty]
+    private string _priceCacheStatsText = string.Empty;
+
+    [ObservableProperty]
+    private string _metadataCacheStatsText = string.Empty;
+
+    [ObservableProperty]
+    private string _cacheActionStatusText = string.Empty;
+
+    public bool HasCacheManagement => _cacheManagement is not null;
+
     public string CurrentVersion { get; } = AppVersionHelper.CurrentVersion;
 
     public string VersionDescription => $"Version {CurrentVersion}";
@@ -72,11 +99,35 @@ public partial class SettingsViewModel : ViewModelBase
 
     public override string Title => "Settings";
 
-    public SettingsViewModel(ISettingsService settings, INavigationService navigation)
+    public SettingsViewModel(
+        ISettingsService settings,
+        INavigationService navigation,
+        ICacheManagementService? cacheManagement = null)
     {
         _settings = settings;
         _navigation = navigation;
+        _cacheManagement = cacheManagement;
         LoadSettings();
+
+        if (_cacheManagement is not null)
+            _ = RefreshCacheStatsAsync();
+        else
+            CacheStatsSummary = "Unavailable";
+    }
+
+    public void AttachCacheManagement(ICacheManagementService cacheManagement)
+    {
+        ArgumentNullException.ThrowIfNull(cacheManagement);
+        if (_cacheManagement is not null)
+            return;
+
+        _cacheManagement = cacheManagement;
+        OnPropertyChanged(nameof(HasCacheManagement));
+        ClearIconCacheCommand.NotifyCanExecuteChanged();
+        ClearPriceCacheCommand.NotifyCanExecuteChanged();
+        ClearAllCachesCommand.NotifyCanExecuteChanged();
+        RefreshCacheStatsCommand.NotifyCanExecuteChanged();
+        _ = RefreshCacheStatsAsync();
     }
 
     private void LoadSettings()
@@ -109,6 +160,8 @@ public partial class SettingsViewModel : ViewModelBase
     public Action? OnSaved { get; set; }
 
     private bool CanSave() => HasChanges;
+
+    private bool CanRunCacheOperation() => _cacheManagement is not null && !IsCacheOperationRunning;
 
     [RelayCommand(CanExecute = nameof(CanSave))]
     private async Task SaveAsync()
@@ -145,6 +198,73 @@ public partial class SettingsViewModel : ViewModelBase
         OnSaved?.Invoke();
     }
 
+    [RelayCommand(CanExecute = nameof(CanRunCacheOperation))]
+    public async Task RefreshCacheStatsAsync(CancellationToken ct = default)
+    {
+        if (_cacheManagement is null)
+        {
+            CacheStatsSummary = "Unavailable";
+            return;
+        }
+
+        try
+        {
+            var stats = await _cacheManagement.GetStatsAsync(ct);
+            IconCacheStatsText = $"{stats.Icons.EntryCount} icons ({FormatBytes(stats.Icons.SizeBytes)})";
+            PriceCacheStatsText = $"{stats.Prices.EntryCount} prices ({FormatBytes(stats.Prices.SizeBytes)})";
+            MetadataCacheStatsText = $"{stats.Metadata.EntryCount} files ({FormatBytes(stats.Metadata.SizeBytes)})";
+            CacheStatsSummary = $"Total: {FormatBytes(stats.TotalSizeBytes)} — Icons: {IconCacheStatsText} · Prices: {PriceCacheStatsText} · Metadata: {MetadataCacheStatsText}";
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+            CacheStatsSummary = "Unable to read cache stats";
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanRunCacheOperation))]
+    private Task ClearIconCacheAsync(CancellationToken ct)
+        => ClearCacheScopeAsync(CacheScope.Icons, "Icon cache cleared", ct);
+
+    [RelayCommand(CanExecute = nameof(CanRunCacheOperation))]
+    private Task ClearPriceCacheAsync(CancellationToken ct)
+        => ClearCacheScopeAsync(CacheScope.Prices, "Price cache cleared", ct);
+
+    [RelayCommand(CanExecute = nameof(CanRunCacheOperation))]
+    private Task ClearAllCachesAsync(CancellationToken ct)
+        => ClearCacheScopeAsync(CacheScope.All, "All caches cleared", ct);
+
+    private async Task ClearCacheScopeAsync(CacheScope scope, string successMessage, CancellationToken ct)
+    {
+        if (_cacheManagement is null || IsCacheOperationRunning)
+            return;
+
+        IsCacheOperationRunning = true;
+        ErrorMessage = null;
+        CacheActionStatusText = string.Empty;
+
+        try
+        {
+            await _cacheManagement.ClearAsync(scope, ct);
+            await RefreshCacheStatsAsync(ct);
+            CacheActionStatusText = successMessage;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+        finally
+        {
+            IsCacheOperationRunning = false;
+        }
+    }
+
     [RelayCommand]
     private void Reset()
     {
@@ -156,5 +276,18 @@ public partial class SettingsViewModel : ViewModelBase
     private void GoBack()
     {
         _navigation.GoBack();
+    }
+
+    public static string FormatBytes(long bytes)
+    {
+        if (bytes <= 0)
+            return "0 B";
+        if (bytes < 1024)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes} B");
+        if (bytes < 1024L * 1024)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / 1024.0:F1} KB");
+        if (bytes < 1024L * 1024 * 1024)
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0):F1} MB");
+        return string.Create(CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB");
     }
 }

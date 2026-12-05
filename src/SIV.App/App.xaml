@@ -2,13 +2,23 @@
     x:Class="SIV.App.App"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:SIV.App">
+    xmlns:converters="using:SIV.App.Converters">
 
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+
+            <converters:BoolToVisibilityConverter x:Key="BoolToVis" />
+            <converters:BoolToVisibilityConverter x:Key="InverseBoolToVis" Invert="True" />
+            <converters:NullToVisibilityConverter x:Key="NullToVis" />
+            <converters:NullToVisibilityConverter x:Key="InverseNullToVis" Invert="True" />
+            <converters:DecimalFormatConverter x:Key="DecimalFormat" />
+            <converters:StringToImageSourceConverter x:Key="StringToImageSource" />
+            <converters:HexStringToBrushConverter x:Key="HexToBrush" />
+            <converters:HexToRadialGlowBrushConverter x:Key="HexToGlow" />
+            <converters:BytesToImageConverter x:Key="BytesToImage" />
         </ResourceDictionary>
     </Application.Resources>
 

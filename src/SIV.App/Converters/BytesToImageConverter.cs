@@ -15,6 +15,8 @@ public sealed class BytesToImageConverter : IValueConverter
         {
             var bitmap = new BitmapImage();
             using var ras = new InMemoryRandomAccessStream();
+            // IMPORTANT: Do NOT wrap AsStreamForWrite() in `using` before SetSource(ras) —
+            // disposing the write adapter closes the underlying InMemoryRandomAccessStream and breaks QR rendering.
             var output = ras.AsStreamForWrite();
             output.Write(bytes, 0, bytes.Length);
             output.Flush();

@@ -1,0 +1,48 @@
+<UserControl
+    x:Class="SIV.App.Controls.PricingStatusBanner"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <StackPanel Spacing="4">
+        <InfoBar Severity="Error"
+                 IsClosable="True"
+                 IsOpen="{x:Bind ViewModel.HasError, Mode=OneWay}"
+                 Closed="ErrorBar_Closed"
+                 Message="{x:Bind ViewModel.ErrorMessage, Mode=OneWay}" />
+
+        <InfoBar Severity="Warning"
+                 IsClosable="False"
+                 IsOpen="{x:Bind ViewModel.IsRateLimited, Mode=OneWay}"
+                 Message="{x:Bind ViewModel.RateLimitBannerMessage, Mode=OneWay}" />
+
+        <StackPanel Spacing="4"
+                    Visibility="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay, Converter={StaticResource BoolToVis}}">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <ProgressRing Grid.Column="0"
+                              IsActive="{x:Bind ViewModel.IsPricingRunning, Mode=OneWay}"
+                              Width="14"
+                              Height="14" />
+                <TextBlock Grid.Column="1"
+                           Text="{x:Bind ViewModel.PricingStatusText, Mode=OneWay}"
+                           ToolTipService.ToolTip="{x:Bind ViewModel.PricingTooltipText, Mode=OneWay}"
+                           FontSize="12"
+                           VerticalAlignment="Center"
+                           Opacity="0.85" />
+                <Button Grid.Column="2"
+                        Content="Cancel"
+                        Padding="8,2"
+                        FontSize="12"
+                        AutomationProperties.Name="Cancel price fetch"
+                        Command="{x:Bind ViewModel.CancelFetchPricesCommand, Mode=OneWay}" />
+            </Grid>
+            <ProgressBar Maximum="{x:Bind ViewModel.PricingProgressMax, Mode=OneWay}"
+                         Value="{x:Bind ViewModel.PricingCompleted, Mode=OneWay}"
+                         IsIndeterminate="{x:Bind ViewModel.IsPricingIndeterminate, Mode=OneWay}" />
+        </StackPanel>
+    </StackPanel>
+</UserControl>

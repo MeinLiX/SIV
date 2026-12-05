@@ -15,12 +15,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   version:
     name: Determine version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
     steps:
       - name: Resolve and validate release version
         id: resolve
@@ -33,9 +38,21 @@ jobs:
           set -euo pipefail
 
           SEMVER_REGEX='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          API_STDERR=$(mktemp)
+          trap 'rm -f "${API_STDERR}"' EXIT
 
-          CURRENT=$(gh api "repos/${GITHUB_REPO}/releases/latest" --jq '.tag_name' 2>/dev/null) || CURRENT="v0.0.0"
-          CURRENT="${CURRENT#v}"
+          if CURRENT_TAG=$(gh api "repos/${GITHUB_REPO}/releases/latest" --jq '.tag_name' 2>"${API_STDERR}"); then
+            CURRENT="${CURRENT_TAG#v}"
+          else
+            if grep -q "HTTP 404" "${API_STDERR}"; then
+              echo "No prior GitHub release found (HTTP 404); starting from 0.0.0."
+              CURRENT="0.0.0"
+            else
+              echo "::error::Failed to query latest release from GitHub API:"
+              cat "${API_STDERR}" >&2
+              exit 1
+            fi
+          fi
           echo "Current version: ${CURRENT}"
 
           if [ -n "${VERSION_OVERRIDE}" ]; then
@@ -59,8 +76,22 @@ jobs:
             exit 1
           fi
 
+          TAG_NAME="v${NEW_VERSION}"
+          MATCHING_TAGS=$(gh api "repos/${GITHUB_REPO}/git/matching-refs/tags/${TAG_NAME}" --jq "[.[] | select(.ref == \"refs/tags/${TAG_NAME}\")] | length")
+          if [ "${MATCHING_TAGS}" -gt 0 ]; then
+            echo "::error::Tag '${TAG_NAME}' already exists in ${GITHUB_REPO}."
+            exit 1
+          fi
+
+          if [[ "${NEW_VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
           echo "version=${NEW_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "New version: ${NEW_VERSION}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "New version: ${NEW_VERSION} (prerelease=${IS_PRERELEASE})"
 
   test:
     name: Build & Test
@@ -81,8 +112,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', '**/*.csproj') }}
+          key: nuget-${{ runner.os }}-test-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', 'global.json', 'build/**', '**/*.csproj') }}
           restore-keys: |
+            nuget-${{ runner.os }}-test-
             nuget-${{ runner.os }}-
 
       - name: Restore solution
@@ -94,7 +126,10 @@ jobs:
 
       - name: Run unit tests
         shell: pwsh
-        run: dotnet test tests/SIV.Tests/SIV.Tests.csproj -c Release --no-restore --verbosity normal
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test tests/SIV.Tests/SIV.Tests.csproj -c Release --no-restore --verbosity normal
 
   build-helpers:
     name: Publish Launcher & Updater (NativeAOT)
@@ -115,8 +150,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', '**/*.csproj') }}
+          key: nuget-${{ runner.os }}-aot-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', 'global.json', 'build/**', '**/*.csproj') }}
           restore-keys: |
+            nuget-${{ runner.os }}-aot-
             nuget-${{ runner.os }}-
 
       - name: Restore Launcher & Updater
@@ -142,6 +178,7 @@ jobs:
             -r win-x64 `
             --no-restore `
             -p:Version="$env:VERSION" `
+            -p:ContinuousIntegrationBuild=true `
             -o publish/launcher
 
       - name: Publish Updater (win-x64 NativeAOT)
@@ -159,6 +196,7 @@ jobs:
             -r win-x64 `
             --no-restore `
             -p:Version="$env:VERSION" `
+            -p:ContinuousIntegrationBuild=true `
             -o publish/updater
 
       - name: Upload helper artifacts
@@ -201,8 +239,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', '**/*.csproj') }}
+          key: nuget-${{ runner.os }}-app-${{ matrix.variant }}-${{ hashFiles('Directory.Packages.props', 'Directory.Build.props', 'global.json', 'build/**', '**/*.csproj') }}
           restore-keys: |
+            nuget-${{ runner.os }}-app-${{ matrix.variant }}-
             nuget-${{ runner.os }}-
 
       - name: Publish SIV.App (win-x64)
@@ -213,6 +252,8 @@ jobs:
           VARIANT: ${{ matrix.variant }}
           WORKSPACE_DIR: ${{ github.workspace }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           if ($env:VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
             throw "Invalid version: $env:VERSION"
           }
@@ -224,10 +265,9 @@ jobs:
             /p:Platform=x64 `
             /p:PublishProfile="$env:PUBLISH_PROFILE" `
             /p:Version="$env:VERSION" `
+            /p:ContinuousIntegrationBuild=true `
+            /p:WarningsAsErrors="NU1902%3BNU1903%3BNU1904" `
             /p:PublishDir="$publishDir"
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
 
       - name: Upload app artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -268,6 +308,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
 
           if ($env:VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
             throw "Invalid version: $env:VERSION"
@@ -283,7 +324,7 @@ jobs:
             $manifestPath = Join-Path $RootPath "siv-release-manifest.json"
             $files = @(Get-ChildItem -Path $RootPath -Recurse -File |
               Where-Object { $_.FullName -ne $manifestPath } |
-              Sort-Object FullName |
+              Sort-Object { [System.IO.Path]::GetRelativePath($RootPath, $_.FullName).Replace('\', '/') } |
               ForEach-Object {
                 $relativePath = [System.IO.Path]::GetRelativePath($RootPath, $_.FullName).Replace('\', '/')
                 $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -311,6 +352,15 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
 
+          $requiredFiles = @(
+            "SIV.exe",
+            "runtime/SIV.App.exe",
+            "runtime/SIV.App.pri",
+            "runtime/dump/cs2/items_game.txt.gz",
+            "runtime/Assets/app/siv_icon.ico",
+            "runtime/updater/SIV.Updater.exe"
+          )
+
           foreach ($variant in @("self-contained", "framework-dependent")) {
             $stage = Join-Path "publish" "release-$variant"
             $runtimeDir = Join-Path $stage "runtime"
@@ -321,7 +371,7 @@ jobs:
             Copy-Item -Path "publish/updater/SIV.Updater.exe" -Destination $updaterDir -Force
             Copy-Item -Path "publish/launcher/SIV.exe" -Destination $stage -Force
 
-            foreach ($req in @("SIV.exe", "runtime/SIV.App.exe", "runtime/updater/SIV.Updater.exe")) {
+            foreach ($req in $requiredFiles) {
               if (-not (Test-Path (Join-Path $stage $req))) {
                 throw "Missing required release file '$req' in $stage"
               }
@@ -335,9 +385,6 @@ jobs:
             Push-Location $stage
             try {
               7z a -tzip -mx=9 -mmt=on "$zipPath" .
-              if ($LASTEXITCODE -ne 0) {
-                throw "7z failed for $zipName with exit code $LASTEXITCODE"
-              }
             } finally {
               Pop-Location
             }
@@ -362,10 +409,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
           VERSION: ${{ needs.version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.version.outputs.is_prerelease }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
 
           if ($env:VERSION -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
             throw "Invalid version: $env:VERSION"
@@ -379,14 +429,14 @@ jobs:
             (New-Object System.Text.UTF8Encoding($false))
           )
 
+          $releaseChannelFlag = if ($env:IS_PRERELEASE -eq "true") { "--prerelease" } else { "--latest" }
+
           gh release create $tag `
             --repo $env:GITHUB_REPO `
+            --target $env:TARGET_SHA `
             --title $tag `
             --notes-file release_notes.md `
-            --latest `
+            $releaseChannelFlag `
             "artifacts/SIV-v$($env:VERSION)-win-x64-self-contained.zip" `
             "artifacts/SIV-v$($env:VERSION)-win-x64-framework-dependent.zip" `
             "artifacts/SHA256SUMS.txt"
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }

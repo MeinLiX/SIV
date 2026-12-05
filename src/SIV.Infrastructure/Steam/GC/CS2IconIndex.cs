@@ -138,7 +138,7 @@ public sealed class CS2IconIndex : IDisposable
             if (IsLoaded || Volatile.Read(ref _disposed) != 0)
                 return;
 
-            var cached = await _fileCache.TryReadCachedAsync(
+            var cached = await ConditionalHttpFileCache.TryReadCachedAsync(
                 _cacheDir,
                 CacheFileName,
                 ParseImagesStreamAsync,
@@ -191,7 +191,7 @@ public sealed class CS2IconIndex : IDisposable
         try
         {
             _iconsByPath = null;
-            _fileCache.DeleteEntry(_cacheDir, CacheFileName);
+            ConditionalHttpFileCache.DeleteEntry(_cacheDir, CacheFileName);
         }
         finally
         {

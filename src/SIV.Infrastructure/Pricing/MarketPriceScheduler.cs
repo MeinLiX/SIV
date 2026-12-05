@@ -516,7 +516,7 @@ public sealed class MarketPriceScheduler : IDisposable
             }
 
             var results = await _priceProvider.GetPricesAsync([name], itemCt).ConfigureAwait(false);
-            var result = results.FirstOrDefault();
+            var result = results.Count > 0 ? results[0] : null;
             var now = _utcNow();
 
             if (result?.PriceUSD is { } price && price > 0)

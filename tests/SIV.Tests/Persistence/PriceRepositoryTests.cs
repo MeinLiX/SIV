@@ -5,7 +5,7 @@ using Xunit;
 
 namespace SIV.Tests.Persistence;
 
-public class PriceRepositoryTests : IDisposable
+public sealed class PriceRepositoryTests : IDisposable
 {
     private readonly string _tempDir;
     private readonly string _dbPath;

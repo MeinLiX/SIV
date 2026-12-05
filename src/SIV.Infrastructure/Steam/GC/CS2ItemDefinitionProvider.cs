@@ -459,7 +459,7 @@ public sealed class CS2ItemDefinitionProvider : IItemDefinitionProvider, IDispos
         }
     }
 
-    private SchemaSnapshot CreateSnapshot(Func<CS2ItemsGameSchema> schemaFactory)
+    private static SchemaSnapshot CreateSnapshot(Func<CS2ItemsGameSchema> schemaFactory)
         => new(schemaFactory, GetItemNameCore);
 
     private static string? GetItemNameCore(CS2ItemsGameSchema schema, uint defIndex)

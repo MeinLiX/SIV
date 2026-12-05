@@ -1,5 +1,6 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using System.Collections.ObjectModel;
+using System.Diagnostics.CodeAnalysis;
 
 namespace SIV.UI.Services;
 
@@ -11,6 +12,7 @@ public enum SortField
     Type,
     Quantity,
     Price,
+    [SuppressMessage("Naming", "CA1720:Identifier contains type name", Justification = "CS2 domain terminology for item wear float value.")]
     Float
 }
 
@@ -56,6 +58,7 @@ public partial class SortState : ObservableObject
     [ObservableProperty]
     private SortOption _selectedOption;
 
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "Bound as an instance property by WinUI XAML {x:Bind}.")]
     public ObservableCollection<SortOption> Options => AllOptions;
 
     public string DirectionGlyph => Direction == SortDirection.Ascending ? "\uE70E" : "\uE70D";

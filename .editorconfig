@@ -1,0 +1,31 @@
+root = true
+
+[*]
+charset = utf-8
+indent_style = space
+indent_size = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{xml,csproj,props,targets,pubxml,slnx,xaml,manifest,yml,yaml,json}]
+indent_size = 2
+
+[*.cs]
+# File-scoped namespaces & modern C# conventions
+csharp_style_namespace_declarations = file_scoped:suggestion
+csharp_prefer_braces = when_multiline:silent
+dotnet_sort_system_directives_first = false
+
+# Structured logging calls use Serilog/ILogger directly; LoggerMessage source-gen delegates
+# add boilerplate without measurable benefit outside ultra-hot loops.
+dotnet_diagnostic.CA1848.severity = none
+dotnet_diagnostic.CA1873.severity = none
+
+[src/SIV.Infrastructure/Protos/*.cs]
+# Valve CS2 protobuf schema type/member names intentionally mirror official .proto definitions.
+dotnet_diagnostic.CA1707.severity = none
+dotnet_diagnostic.CA1711.severity = none
+
+[tests/**.cs]
+# xUnit test method names intentionally use Method_Scenario_ExpectedResult underscores.
+dotnet_diagnostic.CA1707.severity = none

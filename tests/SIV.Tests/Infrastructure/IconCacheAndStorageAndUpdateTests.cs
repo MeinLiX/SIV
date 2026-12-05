@@ -5,6 +5,7 @@ using SIV.Domain.Enums;
 using SIV.Infrastructure.Cache;
 using SIV.Infrastructure.Security;
 using SIV.Infrastructure.Update;
+using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -14,7 +15,7 @@ using Xunit;
 
 namespace SIV.Tests.Infrastructure;
 
-public class IconCacheAndStorageAndUpdateTests : IDisposable
+public sealed class IconCacheAndStorageAndUpdateTests : IDisposable
 {
     private readonly string _tempDir;
 
@@ -162,7 +163,7 @@ public class IconCacheAndStorageAndUpdateTests : IDisposable
         var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         for (var i = 1; i <= 6; i++)
         {
-            var acc = new SavedAccount($"user{i}", (1000 + i).ToString(), $"User {i}", string.Empty, baseTime.AddHours(i));
+            var acc = new SavedAccount($"user{i}", (1000 + i).ToString(CultureInfo.InvariantCulture), $"User {i}", string.Empty, baseTime.AddHours(i));
             await storage.SaveAccountAsync(acc, $"token-{i}");
         }
 

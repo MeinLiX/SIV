@@ -252,6 +252,7 @@ public partial class MainViewModel : ViewModelBase, IDisposable
         _navigation.NavigationChanged -= OnNavigationChanged;
         LoggedOut = null;
         RequestAppExit = null;
+        GC.SuppressFinalize(this);
     }
 
     /// <summary>

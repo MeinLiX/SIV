@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
@@ -75,6 +76,7 @@ public sealed partial class SettingsPage : Page
             : InfoBarSeverity.Informational;
     }
 
+    [SuppressMessage("Performance", "CA1822:Mark members as static", Justification = "WinUI XAML event handler must be an instance method.")]
     private void NumberBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (double.IsNaN(args.NewValue))

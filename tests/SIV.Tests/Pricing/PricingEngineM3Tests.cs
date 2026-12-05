@@ -13,7 +13,7 @@ using Xunit;
 
 namespace SIV.Tests.Pricing;
 
-public class PricingEngineM3Tests : IDisposable
+public sealed class PricingEngineM3Tests : IDisposable
 {
     private readonly string _tempDir;
     private readonly PriceRepository _repo;

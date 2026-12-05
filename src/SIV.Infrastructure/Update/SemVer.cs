@@ -86,4 +86,9 @@ public readonly record struct SemVer(int Major, int Minor, int Patch, int Revisi
 
         return aParts.Length.CompareTo(bParts.Length);
     }
+
+    public static bool operator <(SemVer left, SemVer right) => left.CompareTo(right) < 0;
+    public static bool operator <=(SemVer left, SemVer right) => left.CompareTo(right) <= 0;
+    public static bool operator >(SemVer left, SemVer right) => left.CompareTo(right) > 0;
+    public static bool operator >=(SemVer left, SemVer right) => left.CompareTo(right) >= 0;
 }

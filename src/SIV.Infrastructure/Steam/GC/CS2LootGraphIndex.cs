@@ -282,14 +282,14 @@ internal static class CS2LootGraphIndex
         string lootEntry,
         CS2ItemsGameSchema schema,
         IReadOnlyDictionary<string, int> paintIdsByInternalName,
-        IReadOnlyDictionary<string, int> stickerIdsByInternalName,
-        IReadOnlyDictionary<string, uint> defIndexByEntityName,
+        Dictionary<string, int> stickerIdsByInternalName,
+        Dictionary<string, uint> defIndexByEntityName,
         Func<uint, string?> getItemName,
         out ContainerDropTemplate drop)
     {
         drop = null!;
 
-        if (!lootEntry.StartsWith("[", StringComparison.Ordinal))
+        if (!lootEntry.StartsWith('['))
             return false;
 
         var separatorIndex = lootEntry.IndexOf(']');

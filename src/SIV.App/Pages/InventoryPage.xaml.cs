@@ -9,7 +9,7 @@ using SIV.UI.ViewModels;
 
 namespace SIV.App.Pages;
 
-public sealed partial class InventoryPage : Page
+public sealed partial class InventoryPage : Page, IDisposable
 {
     private readonly ViewportPricingTracker _viewportTracker;
     private readonly InventoryHoverCoordinator _hoverCoordinator;
@@ -70,6 +70,12 @@ public sealed partial class InventoryPage : Page
     private void InventoryPage_Unloaded(object sender, RoutedEventArgs e)
     {
         CleanupPage();
+    }
+
+    public void Dispose()
+    {
+        _viewportTracker.Cleanup();
+        _hoverCoordinator.Dispose();
     }
 
     private void CleanupPage()

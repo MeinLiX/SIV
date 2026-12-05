@@ -497,7 +497,6 @@ public class ViewModelMilestone2Tests
     {
         public uint AppId => 730;
         public string Name => "Counter-Strike 2";
-        public string ShortName => "CS2";
         public string IconPath => string.Empty;
     }
 

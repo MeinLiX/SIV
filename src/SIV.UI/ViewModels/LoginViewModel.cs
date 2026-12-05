@@ -222,6 +222,7 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         _disposed = true;
         ClearSensitiveInputs();
         CtsHelper.CancelAndDispose(ref _qrCts);
+        GC.SuppressFinalize(this);
     }
 
     private static byte[] GenerateQrPng(string url)

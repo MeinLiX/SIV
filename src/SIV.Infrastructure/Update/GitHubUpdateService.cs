@@ -4,6 +4,7 @@ using SIV.Application.Interfaces;
 using SIV.Application.Validation;
 using SIV.Infrastructure.Http;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -242,7 +243,7 @@ public sealed class GitHubUpdateService : IUpdateService, IDisposable
         };
 
         startInfo.ArgumentList.Add("--app-pid");
-        startInfo.ArgumentList.Add(pid.ToString());
+        startInfo.ArgumentList.Add(pid.ToString(CultureInfo.InvariantCulture));
         startInfo.ArgumentList.Add("--app-dir");
         startInfo.ArgumentList.Add(appDir);
         startInfo.ArgumentList.Add("--download-url");

@@ -11,6 +11,7 @@ using SIV.Infrastructure.Pricing;
 using SIV.Infrastructure.Settings;
 using SIV.Infrastructure.Steam.GC;
 using SIV.Infrastructure.Storage;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
@@ -19,7 +20,7 @@ using Xunit;
 
 namespace SIV.Tests.Infrastructure;
 
-public class InfraCachingM2Tests : IDisposable
+public sealed class InfraCachingM2Tests : IDisposable
 {
     private static readonly byte[] ValidPngBytes =
         [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D];
@@ -84,7 +85,7 @@ public class InfraCachingM2Tests : IDisposable
         await File.WriteAllTextAsync(legacyPlain, """{"legacy":true}""");
 
         // Legacy plain file should be readable via fallback before any .gz exists.
-        var legacyRead = await cache.TryReadCachedAsync(
+        var legacyRead = await ConditionalHttpFileCache.TryReadCachedAsync(
             _tempDir,
             "sample.json",
             ParseTextAsync,
@@ -110,7 +111,7 @@ public class InfraCachingM2Tests : IDisposable
         Assert.False(File.Exists(legacyPlain));
 
         // Fresh read from .gz succeeds.
-        var gzRead = await cache.TryReadCachedAsync(
+        var gzRead = await ConditionalHttpFileCache.TryReadCachedAsync(
             _tempDir,
             "sample.json",
             ParseTextAsync,
@@ -144,7 +145,7 @@ public class InfraCachingM2Tests : IDisposable
         Assert.Equal(1, stats.EntryCount);
         Assert.True(stats.SizeBytes > 0);
 
-        cache.DeleteEntry(_tempDir, "sample.json");
+        ConditionalHttpFileCache.DeleteEntry(_tempDir, "sample.json");
         Assert.Equal(0, ConditionalHttpFileCache.GetEntryStats(_tempDir, "sample.json").EntryCount);
     }
 
@@ -334,7 +335,7 @@ public class InfraCachingM2Tests : IDisposable
             await checkConn.OpenAsync();
             await using var idxCmd = checkConn.CreateCommand();
             idxCmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='IX_Prices_UpdatedAt';";
-            var idxCount = Convert.ToInt32(await idxCmd.ExecuteScalarAsync());
+            var idxCount = Convert.ToInt32(await idxCmd.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
             Assert.Equal(1, idxCount);
         }
 

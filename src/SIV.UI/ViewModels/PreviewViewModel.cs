@@ -5,6 +5,7 @@ using SIV.Domain.Entities;
 using SIV.UI.Services;
 using SIV.UI.Utilities;
 using System.Collections.ObjectModel;
+using System.Globalization;
 
 namespace SIV.UI.ViewModels;
 
@@ -35,7 +36,7 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private double _wear = 0.15;
 
-    public string WearText => Wear.ToString("F4");
+    public string WearText => Wear.ToString("F4", CultureInfo.InvariantCulture);
 
     [ObservableProperty]
     private int _seed;
@@ -324,5 +325,6 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
 
         _disposed = true;
         CtsHelper.CancelAndDispose(ref _iconFetchCts);
+        GC.SuppressFinalize(this);
     }
 }

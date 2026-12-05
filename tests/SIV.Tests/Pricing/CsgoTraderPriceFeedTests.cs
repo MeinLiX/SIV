@@ -6,7 +6,7 @@ using Xunit;
 
 namespace SIV.Tests.Pricing;
 
-public class CsgoTraderPriceFeedTests : IDisposable
+public sealed class CsgoTraderPriceFeedTests : IDisposable
 {
     private readonly string _tempDir;
 

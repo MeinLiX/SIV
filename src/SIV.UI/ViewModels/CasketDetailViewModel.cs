@@ -1,3 +1,4 @@
+using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using SIV.Application.DTOs;
@@ -64,7 +65,7 @@ public partial class CasketDetailViewModel : PricedInventoryViewModelBase
         : base(
             pricingService,
             settingsService,
-            scopePrefix: $"casket:{(casketId > 0 ? casketId.ToString() : Guid.NewGuid().ToString("N")[..8])}",
+            scopePrefix: $"casket:{(casketId > 0 ? casketId.ToString(CultureInfo.InvariantCulture) : Guid.NewGuid().ToString("N")[..8])}",
             initialIsGrouped: true)
     {
         _navigation = navigation;

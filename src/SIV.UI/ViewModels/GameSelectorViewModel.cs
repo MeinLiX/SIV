@@ -99,5 +99,6 @@ public partial class GameSelectorViewModel : ViewModelBase, IDisposable
 
         _disposed = true;
         CtsHelper.CancelAndDispose(ref _loadCts);
+        GC.SuppressFinalize(this);
     }
 }

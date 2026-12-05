@@ -8,7 +8,7 @@ using Xunit;
 
 namespace SIV.Tests.Steam;
 
-public class CS2ItemsGameSchemaTests : IDisposable
+public sealed class CS2ItemsGameSchemaTests : IDisposable
 {
     private readonly string _tempDir;
 

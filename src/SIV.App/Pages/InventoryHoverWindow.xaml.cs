@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Globalization;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
@@ -232,21 +233,21 @@ public sealed partial class InventoryHoverWindow : Window, INotifyPropertyChange
 
         if (_mode == InventoryHoverWindowMode.Applied)
         {
-            CollectionCountText.Text = Item.StickerCards.Count.ToString();
+            CollectionCountText.Text = Item.StickerCards.Count.ToString(CultureInfo.InvariantCulture);
             CollectionItemsControl.ItemTemplate = (DataTemplate)RootHitTarget.Resources["InventoryStickerCardTemplate"];
             CollectionItemsControl.ItemsSource = Item.StickerCards;
             UpdateCollectionLayout(Item.StickerCards.Count, StickerColumnWidth, StickerCardHeight, maxViewportHeight, 4);
         }
         else if (_mode == InventoryHoverWindowMode.Origins)
         {
-            CollectionCountText.Text = Item.Origins.Count.ToString();
+            CollectionCountText.Text = Item.Origins.Count.ToString(CultureInfo.InvariantCulture);
             CollectionItemsControl.ItemTemplate = (DataTemplate)RootHitTarget.Resources["InventoryOriginCardTemplate"];
             CollectionItemsControl.ItemsSource = Item.Origins;
             UpdateCollectionLayout(Item.Origins.Count, OriginColumnWidth, OriginCardHeight, maxViewportHeight, 5);
         }
         else
         {
-            CollectionCountText.Text = Item.ContainerDrops.Count.ToString();
+            CollectionCountText.Text = Item.ContainerDrops.Count.ToString(CultureInfo.InvariantCulture);
             CollectionItemsControl.ItemTemplate = (DataTemplate)RootHitTarget.Resources["InventoryContainerDropTemplate"];
             CollectionItemsControl.ItemsSource = Item.ContainerDrops;
             UpdateCollectionLayout(Item.ContainerDrops.Count, ContainerDropColumnWidth, ContainerDropCardHeight, maxViewportHeight, 4);

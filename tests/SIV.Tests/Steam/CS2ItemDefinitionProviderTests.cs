@@ -6,9 +6,11 @@ using Xunit;
 
 namespace SIV.Tests.Steam;
 
-public class CS2ItemDefinitionProviderTests
+public sealed class CS2ItemDefinitionProviderTests : IDisposable
 {
     private readonly CS2ItemDefinitionProvider _provider = new(NullLogger<CS2ItemDefinitionProvider>.Instance);
+
+    public void Dispose() => _provider.Dispose();
 
     [Fact]
     public void GetMarketHashName_SpecialItem_StorageUnit()

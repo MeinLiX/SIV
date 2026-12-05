@@ -101,7 +101,7 @@ public sealed class CS2GCService : IGCService, IDisposable
                 ? $"Steam reports that game playing is currently blocked by another client session (AppId={appId})."
                 : "Steam reports that game playing is currently blocked by another client session.";
 
-            _logger.LogWarning(message);
+            _logger.LogWarning("{Message}", message);
             throw new InvalidOperationException(message);
         }
 

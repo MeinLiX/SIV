@@ -57,7 +57,7 @@ public sealed class ConditionalHttpFileCache : IDisposable
     public static string GetMetadataPath(string cacheDir, string baseFileName)
         => Path.Combine(cacheDir, baseFileName + ".meta.json");
 
-    public async Task<CachedFileReadResult<T>> TryReadCachedAsync<T>(
+    public static async Task<CachedFileReadResult<T>> TryReadCachedAsync<T>(
         string cacheDir,
         string baseFileName,
         Func<Stream, CancellationToken, Task<T?>> parser,
@@ -235,7 +235,7 @@ public sealed class ConditionalHttpFileCache : IDisposable
         }
     }
 
-    public void DeleteEntry(string cacheDir, string baseFileName)
+    public static void DeleteEntry(string cacheDir, string baseFileName)
     {
         if (string.IsNullOrWhiteSpace(cacheDir) || string.IsNullOrWhiteSpace(baseFileName))
             return;

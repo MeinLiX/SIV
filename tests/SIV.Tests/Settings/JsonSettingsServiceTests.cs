@@ -4,7 +4,7 @@ using Xunit;
 
 namespace SIV.Tests.Settings;
 
-public class JsonSettingsServiceTests : IDisposable
+public sealed class JsonSettingsServiceTests : IDisposable
 {
     private readonly string _tempDir;
 

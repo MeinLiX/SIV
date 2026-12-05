@@ -242,7 +242,7 @@ public partial class InventoryItemViewModel : ObservableObject
         IsMarketable = item.Marketable;
         CanFetchPrice = item.CanFetchMarketPrice;
         IsTemporaryTradeLock = item.IsTemporaryTradeLock;
-        TradeLockExpiresText = item.TradeLockExpiresAt?.LocalDateTime.ToString("g") ?? string.Empty;
+        TradeLockExpiresText = item.TradeLockExpiresAt?.LocalDateTime.ToString("g", CultureInfo.CurrentCulture) ?? string.Empty;
         TradeLockRemainingText = FormatTradeLockRemaining(item.TradeLockExpiresAt);
         IsGraffiti = item.IsGraffiti;
         GraffitiUsesText = item.GraffitiUsesRemaining.HasValue ? $"{item.GraffitiUsesRemaining.Value} sprays" : string.Empty;

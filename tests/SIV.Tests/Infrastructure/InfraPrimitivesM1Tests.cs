@@ -15,7 +15,7 @@ using Xunit;
 
 namespace SIV.Tests.Infrastructure;
 
-public class InfraPrimitivesM1Tests : IDisposable
+public sealed class InfraPrimitivesM1Tests : IDisposable
 {
     private const string ValidSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

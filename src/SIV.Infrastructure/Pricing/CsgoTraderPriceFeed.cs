@@ -150,7 +150,7 @@ public sealed class CsgoTraderPriceFeed : IDisposable
             CachedFileReadResult<Dictionary<string, decimal>> staleDiskCandidate = default;
             if (_prices is null)
             {
-                var diskRead = await _fileCache.TryReadCachedAsync(
+                var diskRead = await ConditionalHttpFileCache.TryReadCachedAsync(
                     _cacheDirectory,
                     CacheFileName,
                     ParseSteamJsonStreamAsync,
@@ -246,7 +246,7 @@ public sealed class CsgoTraderPriceFeed : IDisposable
         {
             _prices = null;
             Interlocked.Exchange(ref _loadedAtUtcTicks, 0);
-            _fileCache.DeleteEntry(_cacheDirectory, CacheFileName);
+            ConditionalHttpFileCache.DeleteEntry(_cacheDirectory, CacheFileName);
         }
         finally
         {

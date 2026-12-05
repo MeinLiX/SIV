@@ -17,6 +17,7 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
     private CancellationTokenSource? _iconFetchCts;
     private uint _lastFetchedDefIndex;
     private int _lastFetchedPaintIndex = -1;
+    private bool _suppressSelectionUpdates;
     private bool _disposed;
 
     [ObservableProperty]
@@ -50,9 +51,6 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty]
     private string _exteriorColor = string.Empty;
-
-    [ObservableProperty]
-    private string _rarityColor = string.Empty;
 
     [ObservableProperty]
     private string _searchWeaponText = string.Empty;
@@ -94,24 +92,47 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
     {
         if (value is null)
         {
-            PaintKits.Clear();
-            FilteredPaintKits.Clear();
-            SelectedPaintKit = null;
+            _suppressSelectionUpdates = true;
+            try
+            {
+                PaintKits.Clear();
+                FilteredPaintKits.Clear();
+                SearchSkinText = string.Empty;
+                SelectedPaintKit = null;
+            }
+            finally
+            {
+                _suppressSelectionUpdates = false;
+            }
+
+            OnPropertyChanged(nameof(ShowIconNotAvailable));
+            _ = UpdatePreviewAsync();
             return;
         }
 
         var kits = _provider.GetPaintKitsForWeapon(value.DefIndex);
-        PaintKits = new ObservableCollection<PaintKitInfo>(kits);
-        SearchSkinText = string.Empty;
-        FilteredPaintKits = new ObservableCollection<PaintKitInfo>(kits);
-        SelectedPaintKit = null;
+        _suppressSelectionUpdates = true;
+        try
+        {
+            PaintKits = new ObservableCollection<PaintKitInfo>(kits);
+            SearchSkinText = string.Empty;
+            FilteredPaintKits = new ObservableCollection<PaintKitInfo>(kits);
+            SelectedPaintKit = null;
+        }
+        finally
+        {
+            _suppressSelectionUpdates = false;
+        }
+
+        OnPropertyChanged(nameof(ShowIconNotAvailable));
         _ = UpdatePreviewAsync();
     }
 
     partial void OnSelectedPaintKitChanged(PaintKitInfo? value)
     {
         OnPropertyChanged(nameof(ShowIconNotAvailable));
-        _ = UpdatePreviewAsync(forceIconLookup: true);
+        if (!_suppressSelectionUpdates)
+            _ = UpdatePreviewAsync(forceIconLookup: true);
     }
 
     partial void OnWearChanged(double value)
@@ -136,6 +157,9 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
 
     partial void OnSearchSkinTextChanged(string value)
     {
+        if (_suppressSelectionUpdates)
+            return;
+
         if (string.IsNullOrWhiteSpace(value))
         {
             FilteredPaintKits = new ObservableCollection<PaintKitInfo>(PaintKits);
@@ -157,8 +181,8 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
 
         var paintIndex = SelectedPaintKit?.PaintIndex ?? 0;
         PreviewName = _provider.GetMarketHashName(SelectedWeapon.DefIndex, paintIndex, (float)Wear) ?? string.Empty;
-        ExteriorText = paintIndex > 0 ? GetExteriorString((float)Wear) : string.Empty;
-        ExteriorColor = paintIndex > 0 ? GetExteriorColor((float)Wear) : string.Empty;
+        ExteriorText = paintIndex > 0 ? ExteriorHelper.GetDisplayName((float)Wear) : string.Empty;
+        ExteriorColor = paintIndex > 0 ? ExteriorHelper.GetColor((float)Wear) : string.Empty;
     }
 
     private async Task UpdatePreviewAsync(bool forceIconLookup = false)
@@ -166,16 +190,17 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
         if (_disposed)
             return;
 
+        ErrorMessage = null;
+
         if (SelectedWeapon is null)
         {
-            CancelAndDisposeIconFetchCts();
+            CtsHelper.CancelAndDispose(ref _iconFetchCts);
             _lastFetchedDefIndex = 0;
             _lastFetchedPaintIndex = -1;
             PreviewName = string.Empty;
             PreviewIconUrl = string.Empty;
             ExteriorText = string.Empty;
             ExteriorColor = string.Empty;
-            RarityColor = string.Empty;
             IsLoadingIcon = false;
             return;
         }
@@ -187,7 +212,7 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
         if (!forceIconLookup && _lastFetchedDefIndex == defIndex && _lastFetchedPaintIndex == paintIndex)
             return;
 
-        CancelAndDisposeIconFetchCts();
+        CtsHelper.CancelAndDispose(ref _iconFetchCts);
         _lastFetchedDefIndex = defIndex;
         _lastFetchedPaintIndex = paintIndex;
 
@@ -225,8 +250,7 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
         IsLoadingIcon = true;
         PreviewIconUrl = string.Empty;
 
-        var cts = new CancellationTokenSource();
-        _iconFetchCts = cts;
+        var cts = CtsHelper.Replace(ref _iconFetchCts);
 
         try
         {
@@ -246,6 +270,8 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
                     continue;
 
                 await gcService.FetchIconsFromMarketAsync([mhn], cts.Token);
+                if (_disposed || cts.IsCancellationRequested)
+                    return;
 
                 iconHash = _provider.GetItemIconPath(defIndex, paintIndex);
                 if (iconHash is not null)
@@ -268,55 +294,35 @@ public partial class PreviewViewModel : ViewModelBase, IDisposable
         {
             // Selection changed or navigated back
         }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+            {
+                PreviewIconUrl = string.Empty;
+                ErrorMessage = ex.Message;
+            }
+        }
         finally
         {
-            if (ReferenceEquals(_iconFetchCts, cts))
-            {
+            if (ReferenceEquals(Volatile.Read(ref _iconFetchCts), cts))
                 IsLoadingIcon = false;
-                _iconFetchCts = null;
-            }
-            cts.Dispose();
+            CtsHelper.TryDisposeIfCurrent(ref _iconFetchCts, cts);
         }
     }
-
-    private void CancelAndDisposeIconFetchCts()
-    {
-        var old = _iconFetchCts;
-        _iconFetchCts = null;
-        if (old is null) return;
-        try { old.Cancel(); } catch { }
-        old.Dispose();
-    }
-
-    private static string GetExteriorString(float wear) => wear switch
-    {
-        < 0.07f => "Factory New",
-        < 0.15f => "Minimal Wear",
-        < 0.38f => "Field-Tested",
-        < 0.45f => "Well-Worn",
-        _ => "Battle-Scarred"
-    };
-
-    private static string GetExteriorColor(float wear) => wear switch
-    {
-        < 0.07f => "#4CAF50",
-        < 0.15f => "#8BC34A",
-        < 0.38f => "#FFC107",
-        < 0.45f => "#FF9800",
-        _ => "#F44336"
-    };
 
     [RelayCommand]
     private void GoBack()
     {
-        CancelAndDisposeIconFetchCts();
+        CtsHelper.CancelAndDispose(ref _iconFetchCts);
         _navigation.GoBack();
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
+        if (_disposed)
+            return;
+
         _disposed = true;
-        CancelAndDisposeIconFetchCts();
+        CtsHelper.CancelAndDispose(ref _iconFetchCts);
     }
 }

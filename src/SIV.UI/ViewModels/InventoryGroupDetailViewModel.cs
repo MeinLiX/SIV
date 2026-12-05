@@ -29,10 +29,10 @@ public partial class InventoryGroupDetailViewModel : ViewModelBase
         _navigation = navigation;
         GroupName = groupName;
 
-        var iconByDefIndex = InventoryViewModel.BuildIconMap(items);
+        var iconByDefIndex = InventoryItemViewModelFactory.BuildIconMap(items);
 
         Items = new ObservableCollection<InventoryItemViewModel>(items.Select(i =>
-            InventoryViewModel.CreateViewModel(i, itemDefs, iconByDefIndex)));
+            InventoryItemViewModelFactory.CreateViewModel(i, itemDefs, iconByDefIndex)));
     }
 
     public InventoryGroupDetailViewModel(
@@ -53,7 +53,18 @@ public partial class InventoryGroupDetailViewModel : ViewModelBase
         if (_openCasketItemAsync is null || !item.IsCasket)
             return;
 
-        await _openCasketItemAsync(item, ct);
+        ErrorMessage = null;
+        try
+        {
+            await _openCasketItemAsync(item, ct);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+        }
     }
 
     [RelayCommand]

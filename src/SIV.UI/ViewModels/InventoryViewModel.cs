@@ -4,37 +4,20 @@ using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Entities;
 using SIV.UI.Services;
-using SIV.UI.Utilities;
 using System.Collections.ObjectModel;
 
 namespace SIV.UI.ViewModels;
 
-public partial class InventoryViewModel : ViewModelBase, IDisposable
+public partial class InventoryViewModel : PricedInventoryViewModelBase
 {
     private readonly IGCServiceFactory _gcFactory;
-    private readonly IPricingService _pricingService;
     private readonly INavigationService _navigation;
-    private readonly ISettingsService _settingsService;
     private readonly uint _appId;
-    private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
+    private readonly Dictionary<ulong, decimal> _knownCasketTotals = [];
     private bool _shouldAutoLoadOnActivate;
-    private const string VisibleScopeId = "inventory:visible";
-    private const string PrefetchScopeId = "inventory:prefetch";
 
     private IReadOnlyList<InventoryItem> _allItems = [];
     private Dictionary<uint, string> _iconByDefIndex = [];
-    private Dictionary<string, List<InventoryItemViewModel>> _itemsByMhn = new(StringComparer.OrdinalIgnoreCase);
-    private Dictionary<string, List<InventoryGroupViewModel>> _groupsByMhn = new(StringComparer.OrdinalIgnoreCase);
-    private HashSet<string> _activeVisibleMhns = new(StringComparer.OrdinalIgnoreCase);
-    private readonly CancellationTokenSource _lifecycleCts = new();
-    private CancellationTokenSource? _pricingCts;
-    private CancellationTokenSource? _hoverPriceCts;
-    private CancellationTokenSource? _rateLimitTimerCts;
-    private CancellationTokenSource? _searchDebounceCts;
-    private CancellationTokenSource? _summaryThrottleCts;
-    private bool _itemsFilterDirty = true;
-    private bool _groupsFilterDirty = true;
-    private bool _disposed;
 
     public Action<CasketDetailViewModel>? ShowCasketDialog { get; set; }
 
@@ -51,69 +34,10 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     private ObservableCollection<InventoryItemViewModel> _filteredItems = [];
 
     [ObservableProperty]
-    private bool _isGrouped;
-
-    [ObservableProperty]
-    private string _searchText = string.Empty;
-
-    [ObservableProperty]
     private bool _hideNonMarketable;
 
     [ObservableProperty]
-    private SortState _sort = new();
-
-    [ObservableProperty]
-    private string _selectedTypeFilter = "All";
-
-    [ObservableProperty]
-    private PriceSummaryViewModel _priceSummary = new();
-
-    [ObservableProperty]
-    private bool _isPricingRunning;
-
-    [ObservableProperty]
-    private int _pricingProgress;
-
-    [ObservableProperty]
-    private int _pricingTotal;
-
-    [ObservableProperty]
-    private int _pricingFailed;
-
-    [ObservableProperty]
-    private bool _isRateLimited;
-
-    [ObservableProperty]
-    private string _rateLimitBannerMessage = string.Empty;
-
-    public int PricingCompleted =>
-        PricingTotal > 0 ? Math.Min(PricingTotal, PricingProgress + PricingFailed) : 0;
-
-    public int PricingPercent =>
-        PricingTotal > 0 ? (int)Math.Round(PricingCompleted * 100.0 / PricingTotal) : 0;
-
-    public bool IsPricingIndeterminate => IsPricingRunning && PricingTotal <= 0;
-
-    public string PricingStatusText =>
-        PricingTotal > 0
-            ? $"Fetching prices: {PricingCompleted} / {PricingTotal} ({PricingPercent}%)"
-            : "Fetching prices...";
-
-    public string PricingCompactStatusText =>
-        PricingTotal > 0
-            ? $"{PricingCompleted} / {PricingTotal} ({PricingPercent}%)"
-            : "Fetching...";
-
-    public string PricingTooltipText =>
-        PricingTotal > 0
-            ? $"Fetching prices ({PricingPercent}%)\n\u2713 {PricingProgress} fetched  \u2717 {PricingFailed} failed  \u23f3 {Math.Max(0, PricingTotal - PricingCompleted)} remaining"
-            : string.Empty;
-
-    [ObservableProperty]
     private bool _hasLoadedOnce;
-
-    [ObservableProperty]
-    private ObservableCollection<string> _availableTypes = ["All"];
 
     public override string Title => "Inventory";
 
@@ -122,6 +46,11 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     public bool ShowToolbarLoadingState => HasLoadedOnce && IsBusy;
     public bool ShowToolbarStatusText => ShowToolbarLoadingState && !string.IsNullOrWhiteSpace(StatusText);
 
+    protected override uint MarketAppId => _appId;
+    protected override int EffectiveAppId => (int)_appId;
+    protected override IReadOnlyList<InventoryItemViewModel> AllSourceItems => Items;
+    protected override IReadOnlyList<InventoryGroupViewModel> AllSourceGroups => Groups;
+
     public InventoryViewModel(
         IGCServiceFactory gcFactory,
         IPricingService pricingService,
@@ -129,33 +58,31 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         ISettingsService settingsService,
         uint appId,
         bool autoLoadOnActivate = false)
+        : base(pricingService, settingsService, scopePrefix: "inventory", initialIsGrouped: false)
     {
         _gcFactory = gcFactory;
-        _pricingService = pricingService;
         _navigation = navigation;
-        _settingsService = settingsService;
         _appId = appId;
         _shouldAutoLoadOnActivate = autoLoadOnActivate;
 
-        _pricingService.OnProgressChanged += OnPricingProgress;
-        _pricingService.OnPriceFetched += OnSinglePriceFetched;
-        _pricingService.OnRateLimitStateChanged += OnRateLimitStateChanged;
-        ApplyRateLimitStatus(_pricingService.CurrentRateLimitStatus);
-        Sort.PropertyChanged += (_, _) => ApplyFilter();
-        PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName is nameof(HasLoadedOnce) or nameof(IsBusy))
-            {
-                OnPropertyChanged(nameof(ShowInitialLoadCta));
-                OnPropertyChanged(nameof(ShowInitialLoadingIndicator));
-                OnPropertyChanged(nameof(ShowToolbarLoadingState));
-                OnPropertyChanged(nameof(ShowToolbarStatusText));
-            }
-            else if (e.PropertyName == nameof(StatusText))
-            {
-                OnPropertyChanged(nameof(ShowToolbarStatusText));
-            }
-        };
+        pricingService.OnProgressChanged += OnPricingProgress;
+    }
+
+    partial void OnHideNonMarketableChanged(bool value) => ApplyFilter(markAllDirty: true);
+
+    partial void OnHasLoadedOnceChanged(bool value) => NotifyLoadStateProperties();
+
+    protected override void OnIsBusyChangedCore(bool value) => NotifyLoadStateProperties();
+
+    protected override void OnStatusTextChangedCore(string? value)
+        => OnPropertyChanged(nameof(ShowToolbarStatusText));
+
+    private void NotifyLoadStateProperties()
+    {
+        OnPropertyChanged(nameof(ShowInitialLoadCta));
+        OnPropertyChanged(nameof(ShowInitialLoadingIndicator));
+        OnPropertyChanged(nameof(ShowToolbarLoadingState));
+        OnPropertyChanged(nameof(ShowToolbarStatusText));
     }
 
     public void EnsureInitialLoadStarted()
@@ -170,9 +97,16 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private async Task LoadInventoryAsync(CancellationToken ct)
     {
+        if (IsDisposed)
+            return;
+
         IsBusy = true;
         StatusText = "Connecting to Game Coordinator...";
         ErrorMessage = null;
+        CancelBulkPricesLoad();
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, LifecycleToken);
+        var token = linked.Token;
 
         try
         {
@@ -182,35 +116,45 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
             if (!gcService.IsConnected)
                 await gcService.DisconnectAsync();
 
-            await gcService.ConnectAsync(ct);
+            await gcService.ConnectAsync(token);
 
             StatusText = "Requesting inventory...";
-            _allItems = await gcService.RequestInventoryAsync(ct);
+            _allItems = await gcService.RequestInventoryAsync(token);
+            if (IsDisposed || token.IsCancellationRequested)
+                return;
 
             BuildGroups();
             HasLoadedOnce = true;
 
             StatusText = "Loading cached prices...";
-            await LoadCachedPricesAsync(ct);
+            await LoadCachedPricesAsync(token);
+            if (IsDisposed || token.IsCancellationRequested)
+                return;
 
-            if (_settingsService.UseBulkPriceFeed)
-                _ = LoadBulkPricesAsync(_lifecycleCts.Token);
-
+            TriggerBulkPricesLoadIfEnabled();
             StatusText = $"Loaded {_allItems.Count} items";
         }
         catch (OperationCanceledException)
         {
-            StatusText = "Cancelled";
+            if (!IsDisposed)
+                StatusText = "Cancelled";
         }
         catch (TimeoutException)
         {
-            var logPath = GetLogDirectory();
-            StatusText = "Inventory request timed out";
-            ErrorMessage = $"CS2 inventory loading timed out. Logs: {logPath}";
+            if (!IsDisposed)
+            {
+                var logPath = GetLogDirectory();
+                StatusText = "Inventory request timed out";
+                ErrorMessage = $"CS2 inventory loading timed out. Logs: {logPath}";
+            }
         }
         catch (Exception ex)
         {
-            ErrorMessage = ex.Message;
+            if (!IsDisposed)
+            {
+                StatusText = null;
+                ErrorMessage = ex.Message;
+            }
         }
         finally
         {
@@ -218,325 +162,17 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         }
     }
 
-    [RelayCommand]
-    private async Task FetchPricesAsync()
-    {
-        if (IsPricingRunning) return;
-
-        IsPricingRunning = true;
-        ErrorMessage = null;
-        CancelAndDisposeCts(ref _pricingCts);
-        var cts = new CancellationTokenSource();
-        _pricingCts = cts;
-
-        try
-        {
-            var marketNames = Items
-                .Where(i => i.CanFetchPrice && !string.IsNullOrEmpty(i.MarketHashName))
-                .Select(i => i.MarketHashName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            PricingProgress = 0;
-            PricingFailed = 0;
-            PricingTotal = marketNames.Count;
-            NotifyPricingProgressProperties();
-
-            await _pricingService.StartPriceFetchAsync(_appId, marketNames, cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            StatusText = "Price fetch cancelled";
-        }
-        catch (Exception ex)
-        {
-            ErrorMessage = ex.Message;
-        }
-        finally
-        {
-            IsPricingRunning = false;
-            OnPropertyChanged(nameof(IsPricingIndeterminate));
-            if (ReferenceEquals(_pricingCts, cts))
-                _pricingCts = null;
-            try { cts.Dispose(); } catch { }
-        }
-    }
-
-    [RelayCommand]
-    private void CancelFetchPrices()
-    {
-        var cts = _pricingCts;
-        if (cts is null) return;
-        try { cts.Cancel(); } catch (ObjectDisposedException) { }
-    }
-
-    [RelayCommand]
-    private async Task RefreshItemPriceAsync(InventoryItemViewModel item, CancellationToken ct)
-    {
-        if (string.IsNullOrEmpty(item.MarketHashName) || !item.CanFetchPrice)
-            return;
-
-        item.IsRefreshingPrice = true;
-        try
-        {
-            var result = await _pricingService.RequestPriorityPriceAsync(
-                item.MarketHashName, MarketPricePriority.Immediate, (int)_appId, forceRefresh: true, ct);
-            if (result is not null)
-                ApplyPriceResult(result, immediateSummary: true);
-        }
-        catch (Exception ex)
-        {
-            ErrorMessage = ex.Message;
-        }
-        finally
-        {
-            item.IsRefreshingPrice = false;
-        }
-    }
-
-    [RelayCommand]
-    private async Task RefreshGroupPriceAsync(InventoryGroupViewModel group, CancellationToken ct)
-    {
-        if (string.IsNullOrEmpty(group.MarketHashName) || !group.CanFetchPrice)
-            return;
-
-        group.IsRefreshingPrice = true;
-        try
-        {
-            var result = await _pricingService.RequestPriorityPriceAsync(
-                group.MarketHashName, MarketPricePriority.Immediate, (int)_appId, forceRefresh: true, ct);
-            if (result is not null)
-                ApplyPriceResult(result, immediateSummary: true);
-        }
-        catch (Exception ex)
-        {
-            ErrorMessage = ex.Message;
-        }
-        finally
-        {
-            group.IsRefreshingPrice = false;
-        }
-    }
-
-    public void UpdateVisibleMarketNames(
-        IReadOnlyCollection<string> visibleNames,
-        IReadOnlyCollection<string>? prefetchNames = null)
-    {
-        if (_disposed)
-            return;
-
-        var visibleSet = new HashSet<string>(
-            visibleNames.Where(n => !string.IsNullOrWhiteSpace(n)),
-            StringComparer.OrdinalIgnoreCase);
-
-        // Clear loading indicator on items scrolled out of the visible viewport.
-        foreach (var prev in _activeVisibleMhns)
-        {
-            if (!visibleSet.Contains(prev))
-                SetPriceLoadingState(prev, isLoading: false);
-        }
-
-        _activeVisibleMhns = visibleSet;
-
-        // Mark currently visible unpriced items as loading while queued.
-        foreach (var name in visibleSet)
-            SetPriceLoadingState(name, isLoading: true, onlyIfUnpriced: true);
-
-        if (visibleSet.Count > 0)
-            _pricingService.UpdateScope(VisibleScopeId, visibleSet, MarketPricePriority.Visible, (int)_appId);
-        else
-            _pricingService.CancelScope(VisibleScopeId);
-
-        if (prefetchNames is { Count: > 0 })
-        {
-            var prefetchList = prefetchNames
-                .Where(n => !string.IsNullOrWhiteSpace(n) && !visibleSet.Contains(n))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            if (prefetchList.Count > 0)
-                _pricingService.UpdateScope(PrefetchScopeId, prefetchList, MarketPricePriority.Prefetch, (int)_appId);
-            else
-                _pricingService.CancelScope(PrefetchScopeId);
-        }
-        else
-        {
-            _pricingService.CancelScope(PrefetchScopeId);
-        }
-    }
-
-    public void CancelViewportPricing()
-    {
-        foreach (var prev in _activeVisibleMhns)
-            SetPriceLoadingState(prev, isLoading: false);
-        _activeVisibleMhns.Clear();
-
-        CancelHoverPrice();
-        _pricingService.CancelScope(VisibleScopeId);
-        _pricingService.CancelScope(PrefetchScopeId);
-    }
-
     public void RequestHoverPrice(InventoryItemViewModel item)
-    {
-        if (_disposed || !item.CanFetchPrice || string.IsNullOrEmpty(item.MarketHashName))
-            return;
-
-        CancelAndDisposeCts(ref _hoverPriceCts);
-        var cts = new CancellationTokenSource();
-        _hoverPriceCts = cts;
-        _ = RequestHoverPriceCoreAsync(item.MarketHashName, cts);
-    }
+        => ViewportCoordinator.RequestHoverPrice(item);
 
     public void CancelHoverPrice()
-    {
-        CancelAndDisposeCts(ref _hoverPriceCts);
-    }
-
-    private async Task RequestHoverPriceCoreAsync(string marketHashName, CancellationTokenSource cts)
-    {
-        try
-        {
-            // Short dwell debounce so sweeping pointer across rows doesn't burst Immediate fetches.
-            await Task.Delay(120, cts.Token);
-            if (_disposed || cts.IsCancellationRequested)
-                return;
-
-            SetPriceLoadingState(marketHashName, isLoading: true, onlyIfUnpriced: true);
-            var result = await _pricingService.RequestPriorityPriceAsync(
-                marketHashName, MarketPricePriority.Immediate, (int)_appId, forceRefresh: false, cts.Token);
-
-            if (_disposed || cts.IsCancellationRequested)
-                return;
-
-            if (result is not null)
-                ApplyPriceResult(result, immediateSummary: true);
-            else
-                SetPriceLoadingState(marketHashName, isLoading: false);
-        }
-        catch (OperationCanceledException)
-        {
-            if (!_activeVisibleMhns.Contains(marketHashName))
-                SetPriceLoadingState(marketHashName, isLoading: false);
-        }
-        catch
-        {
-            SetPriceLoadingState(marketHashName, isLoading: false);
-        }
-    }
-
-    private void SetPriceLoadingState(string marketHashName, bool isLoading, bool onlyIfUnpriced = false)
-    {
-        if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
-        {
-            foreach (var item in matchedItems)
-            {
-                if (!item.CanFetchPrice) continue;
-                if (onlyIfUnpriced && (item.PriceUsd.HasValue || item.IsPriceUnavailable)) continue;
-                item.IsPriceLoading = isLoading;
-            }
-        }
-
-        if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
-        {
-            foreach (var group in matchedGroups)
-            {
-                if (!group.CanFetchPrice) continue;
-                if (onlyIfUnpriced && (group.UnitPriceUsd.HasValue || group.IsPriceUnavailable)) continue;
-                group.IsPriceLoading = isLoading;
-            }
-        }
-    }
-
-    private void ApplyPriceResult(PriceResult result, bool immediateSummary = true)
-    {
-        if (PropagatePriceResult(result))
-        {
-            if (immediateSummary)
-                UpdateSummary();
-            else
-                ScheduleSummaryUpdate();
-        }
-    }
-
-    private bool PropagatePriceResult(PriceResult result)
-    {
-        var marketHashName = result.MarketHashName;
-        if (string.IsNullOrEmpty(marketHashName))
-            return false;
-
-        var summaryAffected = false;
-
-        if (result.PriceUSD is { } price)
-        {
-            if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
-            {
-                foreach (var item in matchedItems)
-                {
-                    item.PriceUsd = price;
-                    item.PriceUpdatedAt = result.UpdatedAt;
-                    item.IsPriceUnavailable = false;
-                    item.IsPriceLoading = false;
-                }
-                summaryAffected = true;
-            }
-
-            if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
-            {
-                foreach (var group in matchedGroups)
-                    group.UpdatePrice(price, result.UpdatedAt, isUnavailable: false);
-                summaryAffected = true;
-            }
-        }
-        else if (result.IsUnavailable)
-        {
-            if (_itemsByMhn.TryGetValue(marketHashName, out var matchedItems))
-            {
-                foreach (var item in matchedItems)
-                {
-                    if (!item.PriceUsd.HasValue)
-                        item.IsPriceUnavailable = true;
-                    item.IsPriceLoading = false;
-                }
-            }
-
-            if (_groupsByMhn.TryGetValue(marketHashName, out var matchedGroups))
-            {
-                foreach (var group in matchedGroups)
-                {
-                    if (!group.UnitPriceUsd.HasValue)
-                        group.UpdatePrice(null, result.UpdatedAt, isUnavailable: true);
-                    else
-                        group.IsPriceLoading = false;
-                }
-            }
-        }
-        else
-        {
-            SetPriceLoadingState(marketHashName, isLoading: false);
-        }
-
-        return summaryAffected;
-    }
-
-    [RelayCommand]
-    private async Task OpenCasketAsync(InventoryGroupViewModel group, CancellationToken ct)
-    {
-        var caskets = group.Items.Where(i => i.IsCasket).ToList();
-        if (caskets.Count == 0) return;
-
-        if (caskets.Count == 1)
-        {
-            await OpenCasketItemAsync(caskets[0], ct);
-            return;
-        }
-
-        OpenGroupDetails(group);
-    }
+        => ViewportCoordinator.CancelHoverPrice();
 
     [RelayCommand]
     private async Task OpenCasketItemAsync(InventoryItemViewModel item, CancellationToken ct)
     {
-        if (!item.IsCasket) return;
+        if (IsDisposed || !item.IsCasket)
+            return;
 
         ErrorMessage = null;
 
@@ -547,48 +183,87 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
             async Task<IReadOnlyList<InventoryItem>> LoadContentsAsync(bool forceRefresh, CancellationToken token)
                 => await gcService.RequestCasketContentsAsync(item.Id, forceRefresh, token);
 
+            var casketId = item.Id;
             var casketLabel = !string.IsNullOrWhiteSpace(item.CustomName)
                 ? item.CustomName
                 : item.Name;
-            var vm = new CasketDetailViewModel(casketLabel, item.CustomDescription, [], _navigation, _pricingService, LoadContentsAsync,
-                _gcFactory.GetItemDefinitionProvider(_appId), _settingsService, _appId, casketId: item.Id);
+
+            var vm = new CasketDetailViewModel(
+                casketLabel,
+                item.CustomDescription,
+                [],
+                _navigation,
+                PricingService,
+                LoadContentsAsync,
+                _gcFactory.GetItemDefinitionProvider(_appId),
+                SettingsService,
+                _appId,
+                casketId: casketId);
 
             vm.OnTotalPriceChanged = total =>
             {
-                if (_disposed) return;
-                item.CasketTotalPriceUsd = total > 0 ? total : null;
-                foreach (var g in Groups.Where(g => g.IsCasketGroup && g.Items.Contains(item)))
-                {
-                    var groupSum = g.Items.Where(i => i.CasketTotalPriceUsd.HasValue).Sum(i => i.CasketTotalPriceUsd!.Value);
-                    g.CasketTotalPriceUsd = groupSum > 0 ? groupSum : null;
-                }
-                UpdateSummary();
+                if (IsDisposed)
+                    return;
+
+                Dispatcher.Post(() => ApplyCasketTotalPrice(casketId, total));
             };
 
             if (ShowCasketDialog is not null)
+            {
                 ShowCasketDialog(vm);
+                _ = LoadCasketWindowContentsAsync(vm);
+            }
             else
+            {
                 _navigation.NavigateTo(vm);
-
-            await vm.LoadContentsAsync(false, ct);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, LifecycleToken);
+                await vm.LoadContentsAsync(false, linked.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception ex)
         {
-            ErrorMessage = ex.Message;
+            if (!IsDisposed)
+                ErrorMessage = ex.Message;
         }
     }
 
-    [RelayCommand]
-    private void OpenMarketListing(string? marketHashName)
+    private static async Task LoadCasketWindowContentsAsync(CasketDetailViewModel vm)
     {
-        SteamMarketUrl.Open(_appId, marketHashName ?? string.Empty, _settingsService.OpenLinkIn);
+        try
+        {
+            await vm.LoadContentsAsync(forceRefresh: false);
+        }
+        catch
+        {
+            // Errors and cancellation are already surfaced on CasketDetailViewModel.
+        }
     }
 
-    public string MarketLinkTooltip => SteamMarketUrl.GetTooltip(_settingsService.OpenLinkIn);
-
-    public void RefreshSettingsBindings()
+    private void ApplyCasketTotalPrice(ulong casketId, decimal total)
     {
-        OnPropertyChanged(nameof(MarketLinkTooltip));
+        if (IsDisposed)
+            return;
+
+        if (total > 0)
+            _knownCasketTotals[casketId] = total;
+        else
+            _knownCasketTotals.Remove(casketId);
+
+        var targetItem = Items.FirstOrDefault(i => i.Id == casketId);
+        if (targetItem is null)
+            return;
+
+        targetItem.CasketTotalPriceUsd = total > 0 ? total : null;
+        foreach (var g in Groups.Where(g => g.IsCasketGroup && g.Items.Contains(targetItem)))
+        {
+            var groupSum = g.Items.Where(i => i.CasketTotalPriceUsd.HasValue).Sum(i => i.CasketTotalPriceUsd!.Value);
+            g.CasketTotalPriceUsd = groupSum > 0 ? groupSum : null;
+        }
+
+        UpdateSummary();
     }
 
     [RelayCommand]
@@ -606,16 +281,6 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
     }
 
     [RelayCommand]
-    private void ToggleSort(string fieldName)
-    {
-        if (Enum.TryParse<SortField>(fieldName, out var field))
-            Sort.Toggle(field);
-    }
-
-    [RelayCommand]
-    private void ToggleSortDirection() => Sort.ToggleDirection();
-
-    [RelayCommand]
     private void OpenPreview()
     {
         var provider = _gcFactory.GetItemDefinitionProvider(_appId);
@@ -626,50 +291,14 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         _navigation.NavigateTo(vm);
     }
 
-    partial void OnSearchTextChanged(string value) => ScheduleDebouncedFilter();
-    partial void OnIsGroupedChanged(bool value) => ApplyFilter(rebuildInactive: false);
-    partial void OnHideNonMarketableChanged(bool value) => ApplyFilter(markAllDirty: true);
-    partial void OnSelectedTypeFilterChanged(string value) => ApplyFilter(markAllDirty: true);
-
-    private void ScheduleDebouncedFilter()
-    {
-        _itemsFilterDirty = true;
-        _groupsFilterDirty = true;
-
-        if (_uiContext is null)
-        {
-            ApplyFilter();
-            return;
-        }
-
-        CancelAndDisposeCts(ref _searchDebounceCts);
-        var cts = new CancellationTokenSource();
-        _searchDebounceCts = cts;
-        _ = RunDebouncedFilterAsync(cts);
-    }
-
-    private async Task RunDebouncedFilterAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            await Task.Delay(150, cts.Token);
-            if (_disposed || cts.IsCancellationRequested)
-                return;
-
-            ApplyFilter();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-    }
-
     public async Task ResolveHoverIconsAsync(InventoryItemViewModel item, CancellationToken ct)
     {
         var provider = _gcFactory.GetItemDefinitionProvider(_appId);
         if (provider is null)
             return;
 
-        ResolveOriginIcons(item.Origins, _iconByDefIndex, provider);
+        if (InventoryItemViewModelFactory.ResolveOriginIcons(item.Origins, _iconByDefIndex, provider))
+            item.Origins = item.Origins.ToList();
 
         var unresolvedMhns = new List<string>();
 
@@ -696,235 +325,29 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         await gcService.FetchIconsFromMarketAsync(unresolvedMhns, ct);
 
         item.ContainerDrops = provider.GetContainerDrops(item.Source.DefIndex);
-        ResolveOriginIcons(item.Origins, _iconByDefIndex, provider);
+        if (InventoryItemViewModelFactory.ResolveOriginIcons(item.Origins, _iconByDefIndex, provider))
+            item.Origins = item.Origins.ToList();
     }
 
-    private void BuildGroups()
+    protected override async Task RunPriceFetchCoreAsync(IReadOnlyList<string> marketNames, CancellationToken ct)
     {
-        var provider = _gcFactory.GetItemDefinitionProvider(_appId);
-        _iconByDefIndex = BuildIconMap(_allItems);
-
-        InventoryItemViewModel CreateVm(InventoryItem item)
-            => CreateViewModel(item, provider, _iconByDefIndex);
-
-        var itemVms = _allItems
-            .Where(i => i.ContainedInCasketId == 0)
-            .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(i => i.PaintWear)
-            .ThenBy(i => i.Id)
-            .Select(CreateVm)
-            .ToList();
-
-        Items = new ObservableCollection<InventoryItemViewModel>(itemVms);
-
-        var grouped = itemVms
-            .GroupBy(vm => vm.Source.GroupKey)
-            .Select(g => new InventoryGroupViewModel(g))
-            .OrderByDescending(g => g.Count)
-            .ToList();
-
-        Groups = new ObservableCollection<InventoryGroupViewModel>(grouped);
-
-        RebuildPriceIndexes();
-
-        var types = Items
-            .Select(i => i.BaseName)
-            .Where(t => !string.IsNullOrWhiteSpace(t))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        AvailableTypes = new ObservableCollection<string>(["All", .. types]);
-        if (!AvailableTypes.Contains(SelectedTypeFilter))
-            SelectedTypeFilter = "All";
-
-        ApplyFilter(markAllDirty: true);
+        SetPricingProgress(fetched: 0, failed: 0, total: marketNames.Count);
+        await PricingService!.StartPriceFetchAsync(_appId, marketNames, ct);
     }
 
-    private void RebuildPriceIndexes()
-    {
-        var itemsMap = new Dictionary<string, List<InventoryItemViewModel>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in Items)
-        {
-            if (string.IsNullOrEmpty(item.MarketHashName)) continue;
-            if (!itemsMap.TryGetValue(item.MarketHashName, out var list))
-            {
-                list = [];
-                itemsMap[item.MarketHashName] = list;
-            }
-            list.Add(item);
-        }
-        _itemsByMhn = itemsMap;
+    protected override bool MatchesItemFilter(InventoryItemViewModel item, string? term, bool hasTypeFilter)
+        => (!HideNonMarketable || item.IsMarketable) && base.MatchesItemFilter(item, term, hasTypeFilter);
 
-        var groupsMap = new Dictionary<string, List<InventoryGroupViewModel>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var group in Groups)
-        {
-            if (string.IsNullOrEmpty(group.MarketHashName)) continue;
-            if (!groupsMap.TryGetValue(group.MarketHashName, out var list))
-            {
-                list = [];
-                groupsMap[group.MarketHashName] = list;
-            }
-            list.Add(group);
-        }
-        _groupsByMhn = groupsMap;
-    }
+    protected override bool MatchesGroupFilter(InventoryGroupViewModel group, string? term, bool hasTypeFilter)
+        => (!HideNonMarketable || group.Items.Any(i => i.IsMarketable)) && base.MatchesGroupFilter(group, term, hasTypeFilter);
 
-    private void ApplyFilter(bool markAllDirty = true, bool rebuildInactive = false)
-    {
-        if (markAllDirty)
-        {
-            _itemsFilterDirty = true;
-            _groupsFilterDirty = true;
-        }
+    protected override void SetFilteredItems(IReadOnlyList<InventoryItemViewModel> items)
+        => FilteredItems = new ObservableCollection<InventoryItemViewModel>(items);
 
-        var term = string.IsNullOrWhiteSpace(SearchText) ? null : SearchText.Trim();
-        var hasTypeFilter = SelectedTypeFilter != "All" && !string.IsNullOrEmpty(SelectedTypeFilter);
+    protected override void SetFilteredGroups(IReadOnlyList<InventoryGroupViewModel> groups)
+        => FilteredGroups = new ObservableCollection<InventoryGroupViewModel>(groups);
 
-        if ((IsGrouped && _groupsFilterDirty) || rebuildInactive)
-        {
-            IEnumerable<InventoryGroupViewModel> filteredGroups = Groups;
-            if (HideNonMarketable)
-                filteredGroups = filteredGroups.Where(g => g.Items.Any(i => i.IsMarketable));
-            if (hasTypeFilter)
-                filteredGroups = filteredGroups.Where(g =>
-                    g.Items.Any(i => i.BaseName.Equals(SelectedTypeFilter, StringComparison.OrdinalIgnoreCase)));
-            if (term is not null)
-                filteredGroups = filteredGroups.Where(g =>
-                    g.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
-                    || g.MarketHashName.Contains(term, StringComparison.OrdinalIgnoreCase));
-
-            FilteredGroups = new ObservableCollection<InventoryGroupViewModel>(SortHelper.SortGroups(filteredGroups, Sort));
-            _groupsFilterDirty = false;
-        }
-
-        if ((!IsGrouped && _itemsFilterDirty) || rebuildInactive)
-        {
-            IEnumerable<InventoryItemViewModel> filteredItems = Items;
-            if (HideNonMarketable)
-                filteredItems = filteredItems.Where(i => i.IsMarketable);
-            if (hasTypeFilter)
-                filteredItems = filteredItems.Where(i =>
-                    i.BaseName.Equals(SelectedTypeFilter, StringComparison.OrdinalIgnoreCase));
-            if (term is not null)
-                filteredItems = filteredItems.Where(i =>
-                    i.Name.Contains(term, StringComparison.OrdinalIgnoreCase)
-                    || i.MarketHashName.Contains(term, StringComparison.OrdinalIgnoreCase)
-                    || i.TechnicalSummary.Contains(term, StringComparison.OrdinalIgnoreCase)
-                    || i.StickersSummary.Contains(term, StringComparison.OrdinalIgnoreCase)
-                    || i.KeychainSummary.Contains(term, StringComparison.OrdinalIgnoreCase));
-
-            FilteredItems = new ObservableCollection<InventoryItemViewModel>(SortHelper.SortItems(filteredItems, Sort));
-            _itemsFilterDirty = false;
-        }
-
-        UpdateSummary();
-    }
-
-    private void ScheduleSummaryUpdate()
-    {
-        if (_uiContext is null)
-        {
-            UpdateSummary();
-            return;
-        }
-
-        if (_summaryThrottleCts is not null)
-            return;
-
-        var cts = new CancellationTokenSource();
-        _summaryThrottleCts = cts;
-        _ = RunThrottledSummaryAsync(cts);
-    }
-
-    private async Task RunThrottledSummaryAsync(CancellationTokenSource cts)
-    {
-        try
-        {
-            await Task.Delay(150, cts.Token);
-            if (_disposed || cts.IsCancellationRequested)
-                return;
-
-            _summaryThrottleCts = null;
-            cts.Dispose();
-            UpdateSummary();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-    }
-
-
-
-    private void ApplyPrices(IEnumerable<PriceResult> prices)
-    {
-        var anySummaryChange = false;
-        foreach (var result in prices)
-        {
-            if (PropagatePriceResult(result))
-                anySummaryChange = true;
-        }
-
-        if (anySummaryChange)
-            UpdateSummary();
-    }
-
-    private async Task LoadCachedPricesAsync(CancellationToken ct)
-    {
-        var names = Items
-            .Where(i => i.CanFetchPrice && !string.IsNullOrEmpty(i.MarketHashName))
-            .Select(i => i.MarketHashName)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (names.Count == 0) return;
-
-        var cached = await _pricingService.GetCachedPricesAsync(names, (int)_appId, includeStale: true, ct);
-        if (_disposed || cached.Count == 0) return;
-
-        ApplyPrices(cached.Values);
-    }
-
-    private async Task LoadBulkPricesAsync(CancellationToken ct)
-    {
-        try
-        {
-            var names = Items
-                .Where(i => i.CanFetchPrice && !string.IsNullOrEmpty(i.MarketHashName))
-                .Select(i => i.MarketHashName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            if (names.Count == 0) return;
-
-            var loaded = await _pricingService.EnsureBulkPricesLoadedAsync((int)_appId, names, ct);
-            if (_disposed || ct.IsCancellationRequested || loaded <= 0)
-                return;
-
-            var cached = await _pricingService.GetCachedPricesAsync(names, (int)_appId, includeStale: true, ct);
-            if (_disposed || ct.IsCancellationRequested || cached.Count == 0)
-                return;
-
-            void ApplyOnUi()
-            {
-                if (!_disposed)
-                    ApplyPrices(cached.Values);
-            }
-
-            if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-                _uiContext.Post(_ => ApplyOnUi(), null);
-            else
-                ApplyOnUi();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch
-        {
-            // Bulk feed is optional; fail-safe to live lazy pricing
-        }
-    }
-
-    private void UpdateSummary()
+    protected override void UpdateSummary()
     {
         int totalItems;
         int pricedItems;
@@ -955,230 +378,81 @@ public partial class InventoryViewModel : ViewModelBase, IDisposable
         PriceSummary.Update(totalItems, pricedItems, totalValue, "USD", storageItems, casketTotalValue, groupedCount);
     }
 
+    private void BuildGroups()
+    {
+        ViewportCoordinator.ClearActiveLoadingIndicators();
+
+        var provider = _gcFactory.GetItemDefinitionProvider(_appId);
+        _iconByDefIndex = InventoryItemViewModelFactory.BuildIconMap(_allItems);
+
+        var itemVms = _allItems
+            .Where(i => i.ContainedInCasketId == 0)
+            .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(i => i.PaintWear)
+            .ThenBy(i => i.Id)
+            .Select(item =>
+            {
+                var vm = InventoryItemViewModelFactory.CreateViewModel(item, provider, _iconByDefIndex);
+                if (vm.IsCasket && _knownCasketTotals.TryGetValue(vm.Id, out var knownTotal))
+                    vm.CasketTotalPriceUsd = knownTotal;
+                return vm;
+            })
+            .ToList();
+
+        Items = new ObservableCollection<InventoryItemViewModel>(itemVms);
+
+        var grouped = itemVms
+            .GroupBy(vm => vm.Source.GroupKey)
+            .Select(g =>
+            {
+                var groupVm = new InventoryGroupViewModel(g);
+                if (groupVm.IsCasketGroup)
+                {
+                    var groupSum = groupVm.Items
+                        .Where(i => i.CasketTotalPriceUsd.HasValue)
+                        .Sum(i => i.CasketTotalPriceUsd!.Value);
+                    if (groupSum > 0)
+                        groupVm.CasketTotalPriceUsd = groupSum;
+                }
+                return groupVm;
+            })
+            .OrderByDescending(g => g.Count)
+            .ToList();
+
+        Groups = new ObservableCollection<InventoryGroupViewModel>(grouped);
+
+        PriceIndex.Rebuild(Items, Groups);
+        RebuildAvailableTypes(Items);
+        ApplyFilter(markAllDirty: true);
+    }
+
     private void OnPricingProgress(PriceFetchProgress progress)
     {
-        if (_disposed) return;
-
-        if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => { if (!_disposed) ApplyPricingProgress(progress); }, null);
-        else
-            ApplyPricingProgress(progress);
-    }
-
-    private void OnSinglePriceFetched(PriceResult result)
-    {
-        if (_disposed)
+        if (IsDisposed || !IsPricingRunning)
             return;
 
-        if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => { if (!_disposed) ApplyPriceResult(result, immediateSummary: false); }, null);
-        else
-            ApplyPriceResult(result, immediateSummary: false);
-    }
-
-    private void OnRateLimitStateChanged(RateLimitStatus status)
-    {
-        if (_disposed)
-            return;
-
-        if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-            _uiContext.Post(_ => { if (!_disposed) ApplyRateLimitStatus(status); }, null);
-        else
-            ApplyRateLimitStatus(status);
-    }
-
-    private void ApplyRateLimitStatus(RateLimitStatus status)
-    {
-        CancelAndDisposeCts(ref _rateLimitTimerCts);
-
-        if (!status.IsRateLimited)
+        Dispatcher.Post(() =>
         {
-            IsRateLimited = false;
-            RateLimitBannerMessage = string.Empty;
-            return;
+            if (IsDisposed || !IsPricingRunning)
+                return;
+
+            SetPricingProgress(progress.FetchedItems, progress.FailedItems, progress.TotalItems);
+            StatusText = PricingStatusText;
+        });
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (PricingService is not null)
+                PricingService.OnProgressChanged -= OnPricingProgress;
+            ShowCasketDialog = null;
         }
 
-        IsRateLimited = true;
-        RateLimitBannerMessage = FormatRateLimitMessage(status);
-
-        if (status.CooldownUntilUtc is { } untilUtc && untilUtc > DateTime.UtcNow && _uiContext is not null)
-        {
-            var cts = new CancellationTokenSource();
-            _rateLimitTimerCts = cts;
-            _ = RunRateLimitCountdownAsync(status, cts);
-        }
-    }
-
-    private async Task RunRateLimitCountdownAsync(RateLimitStatus status, CancellationTokenSource cts)
-    {
-        try
-        {
-            while (!_disposed && !cts.IsCancellationRequested && status.CooldownUntilUtc is { } untilUtc)
-            {
-                var remaining = untilUtc - DateTime.UtcNow;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    IsRateLimited = false;
-                    RateLimitBannerMessage = string.Empty;
-                    return;
-                }
-
-                RateLimitBannerMessage = FormatRateLimitMessage(status);
-                await Task.Delay(1000, cts.Token);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-    }
-
-    internal static string FormatRateLimitMessage(RateLimitStatus status)
-    {
-        if (status.CooldownUntilUtc is { } untilUtc)
-        {
-            var seconds = (int)Math.Ceiling((untilUtc - DateTime.UtcNow).TotalSeconds);
-            if (seconds > 0)
-                return $"Steam Market rate limit reached — pausing requests for {seconds}s";
-        }
-
-        return string.IsNullOrWhiteSpace(status.Message)
-            ? "Steam Market rate limit reached — requests temporarily paused"
-            : status.Message;
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-
-        CancelViewportPricing();
-        _pricingService.OnProgressChanged -= OnPricingProgress;
-        _pricingService.OnPriceFetched -= OnSinglePriceFetched;
-        _pricingService.OnRateLimitStateChanged -= OnRateLimitStateChanged;
-        ShowCasketDialog = null;
-
-        try { _lifecycleCts.Cancel(); } catch { }
-        _lifecycleCts.Dispose();
-        CancelAndDisposeCts(ref _pricingCts);
-        CancelAndDisposeCts(ref _hoverPriceCts);
-        CancelAndDisposeCts(ref _rateLimitTimerCts);
-        CancelAndDisposeCts(ref _searchDebounceCts);
-        CancelAndDisposeCts(ref _summaryThrottleCts);
-    }
-
-    private static void CancelAndDisposeCts(ref CancellationTokenSource? ctsField)
-    {
-        var cts = ctsField;
-        ctsField = null;
-        if (cts is null) return;
-        try { cts.Cancel(); } catch { }
-        cts.Dispose();
-    }
-
-    private void ApplyPricingProgress(PriceFetchProgress progress)
-    {
-        PricingProgress = progress.FetchedItems;
-        PricingTotal = progress.TotalItems;
-        PricingFailed = progress.FailedItems;
-        NotifyPricingProgressProperties();
-        StatusText = PricingStatusText;
-    }
-
-    private void NotifyPricingProgressProperties()
-    {
-        OnPropertyChanged(nameof(PricingCompleted));
-        OnPropertyChanged(nameof(PricingPercent));
-        OnPropertyChanged(nameof(IsPricingIndeterminate));
-        OnPropertyChanged(nameof(PricingStatusText));
-        OnPropertyChanged(nameof(PricingCompactStatusText));
-        OnPropertyChanged(nameof(PricingTooltipText));
+        base.Dispose(disposing);
     }
 
     private static string GetLogDirectory()
         => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV", "logs");
-
-    internal static Dictionary<uint, string> BuildIconMap(IEnumerable<InventoryItem> items)
-    {
-        var map = new Dictionary<uint, string>();
-        foreach (var item in items)
-        {
-            if (!string.IsNullOrEmpty(item.IconUrl) && !map.ContainsKey(item.DefIndex))
-                map[item.DefIndex] = item.IconUrl;
-        }
-        return map;
-    }
-
-    internal static InventoryItemViewModel CreateViewModel(
-        InventoryItem item, IItemDefinitionProvider? provider, Dictionary<uint, string> iconByDefIndex)
-    {
-        var vm = new InventoryItemViewModel(item);
-        if (provider is not null)
-            PopulateItemMetadata(vm, item, provider, iconByDefIndex);
-        return vm;
-    }
-
-    internal static void ResolveOriginIcons(IReadOnlyList<ItemOriginInfo> origins, Dictionary<uint, string> iconByDefIndex, IItemDefinitionProvider? provider = null)
-    {
-        foreach (var origin in origins)
-        {
-            if (!string.IsNullOrEmpty(origin.IconUrl))
-                continue;
-
-            if (origin.DefIndex > 0 && iconByDefIndex.TryGetValue((uint)origin.DefIndex, out var url))
-            {
-                origin.IconUrl = url;
-                continue;
-            }
-
-            if (provider is not null && !string.IsNullOrEmpty(origin.Name))
-            {
-                var hash = provider.ResolveIconHash(origin.Name);
-                if (!string.IsNullOrEmpty(hash))
-                {
-                    origin.IconUrl = hash;
-                    continue;
-                }
-            }
-
-            if (origin.DefIndex > 0 && provider is not null)
-                origin.IconUrl = provider.GetItemIconPath((uint)origin.DefIndex, 0) ?? string.Empty;
-        }
-    }
-
-    internal static void PopulateStickerCards(InventoryItemViewModel vm, InventoryItem item, IItemDefinitionProvider provider)
-    {
-        var cards = new List<StickerCardInfo>();
-        foreach (var s in item.Stickers)
-        {
-            cards.Add(new StickerCardInfo
-            {
-                Name = s.Name,
-                IconUrl = provider.GetStickerIconUrl(s.StickerId),
-                Wear = s.Wear
-            });
-        }
-        if (item.Keychain is not null)
-        {
-            cards.Add(new StickerCardInfo
-            {
-                Name = item.Keychain.Name,
-                IconUrl = provider.GetKeychainIconUrl(item.Keychain.KeychainId),
-                IsKeychain = true
-            });
-        }
-        if (cards.Count > 0)
-            vm.StickerCards = cards;
-    }
-
-    internal static void PopulateItemMetadata(
-        InventoryItemViewModel vm,
-        InventoryItem item,
-        IItemDefinitionProvider provider,
-        Dictionary<uint, string> iconByDefIndex)
-    {
-        vm.Origins = provider.GetItemOrigins(item.PaintIndex, item.DefIndex, item.Stickers.Count > 0 ? item.Stickers[0].StickerId : 0);
-        ResolveOriginIcons(vm.Origins, iconByDefIndex, provider);
-        PopulateStickerCards(vm, item, provider);
-        vm.ContainerDrops = provider.GetContainerDrops(item.DefIndex);
-    }
 }

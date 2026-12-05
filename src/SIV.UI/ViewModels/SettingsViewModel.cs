@@ -3,7 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using SIV.Application.Interfaces;
 using SIV.Domain.Enums;
 using SIV.UI.Services;
-using System.Reflection;
+using SIV.UI.Utilities;
 
 namespace SIV.UI.ViewModels;
 
@@ -48,9 +48,7 @@ public partial class SettingsViewModel : ViewModelBase
     [ObservableProperty]
     private bool _hasChanges;
 
-    public string CurrentVersion { get; } = Assembly.GetEntryAssembly()
-        ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-        ?.InformationalVersion?.Split('+')[0] ?? "0.0.0";
+    public string CurrentVersion { get; } = AppVersionHelper.CurrentVersion;
 
     public string VersionDescription => $"Version {CurrentVersion}";
 
@@ -121,16 +119,26 @@ public partial class SettingsViewModel : ViewModelBase
         PriceMaxConsecutiveFailures = Math.Clamp(PriceMaxConsecutiveFailures, 1, 20);
         PriceRetryDelaySeconds = Math.Clamp(PriceRetryDelaySeconds, 1, 120);
 
+        var theme = Enum.IsDefined((AppTheme)SelectedThemeIndex)
+            ? (AppTheme)SelectedThemeIndex
+            : _settings.Theme;
+        SelectedThemeIndex = (int)theme;
+
+        var openLinkIn = Enum.IsDefined((OpenLinkIn)SelectedOpenLinkInIndex)
+            ? (OpenLinkIn)SelectedOpenLinkInIndex
+            : _settings.OpenLinkIn;
+        SelectedOpenLinkInIndex = (int)openLinkIn;
+
         _settings.PriceCacheDurationHours = PriceCacheDurationHours;
         _settings.PriceRequestDelayMs = PriceRequestDelayMs;
         _settings.PriceMaxConcurrency = PriceMaxConcurrency;
         _settings.PriceMaxConsecutiveFailures = PriceMaxConsecutiveFailures;
         _settings.PriceRetryDelaySeconds = PriceRetryDelaySeconds;
         _settings.UseBulkPriceFeed = UseBulkPriceFeed;
-        _settings.Theme = (AppTheme)SelectedThemeIndex;
+        _settings.Theme = theme;
         _settings.EnableIconCache = EnableIconCache;
         _settings.ShowUpdateButton = ShowUpdateButton;
-        _settings.OpenLinkIn = (OpenLinkIn)SelectedOpenLinkInIndex;
+        _settings.OpenLinkIn = openLinkIn;
         await _settings.SaveAsync();
         HasChanges = false;
         StatusText = "Settings saved";

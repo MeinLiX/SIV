@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using SIV.Domain.Entities;
 using SIV.Domain.Enums;
+using SIV.UI.Services;
 using SIV.UI.Utilities;
 using System.Globalization;
 
@@ -247,7 +248,7 @@ public partial class InventoryItemViewModel : ObservableObject
         GraffitiUsesText = item.GraffitiUsesRemaining.HasValue ? $"{item.GraffitiUsesRemaining.Value} sprays" : string.Empty;
         RarityColor = item.RarityColor;
         QualityColor = item.QualityColor;
-        ExteriorColor = GetExteriorColor(item.Exterior);
+        ExteriorColor = ExteriorHelper.GetColor(item.Exterior);
         Origin = item.Origin;
 
         TechnicalSummary = BuildTechnicalSummary();
@@ -355,15 +356,7 @@ public partial class InventoryItemViewModel : ObservableObject
         _ => "Unknown"
     };
 
-    public string ExteriorDisplayName => Exterior switch
-    {
-        ItemExterior.FactoryNew => "Factory New",
-        ItemExterior.MinimalWear => "Minimal Wear",
-        ItemExterior.FieldTested => "Field-Tested",
-        ItemExterior.WellWorn => "Well-Worn",
-        ItemExterior.BattleScarred => "Battle-Scarred",
-        _ => ""
-    };
+    public string ExteriorDisplayName => ExteriorHelper.GetDisplayName(Exterior);
 
     public string QualityDisplayName => Quality switch
     {
@@ -405,18 +398,10 @@ public partial class InventoryItemViewModel : ObservableObject
             return $"{(int)remaining.TotalDays}d {remaining.Hours}h";
         if (remaining.TotalHours >= 1)
             return $"{(int)remaining.TotalHours}h {remaining.Minutes}m";
-        return $"{remaining.Minutes}m";
+        if (remaining.Minutes >= 1)
+            return $"{remaining.Minutes}m";
+        return "< 1m";
     }
-
-    private static string GetExteriorColor(ItemExterior exterior) => exterior switch
-    {
-        ItemExterior.FactoryNew => "#4CAF50",
-        ItemExterior.MinimalWear => "#8BC34A",
-        ItemExterior.FieldTested => "#FFC107",
-        ItemExterior.WellWorn => "#FF9800",
-        ItemExterior.BattleScarred => "#F44336",
-        _ => string.Empty
-    };
 
     private static string FormatSticker(InventorySticker sticker)
     {

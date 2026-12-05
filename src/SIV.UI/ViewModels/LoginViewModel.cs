@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using QRCoder;
 using SIV.Application.Interfaces;
 using SIV.Domain.Enums;
+using SIV.UI.Services;
 
 namespace SIV.UI.ViewModels;
 
@@ -11,8 +12,9 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
     private readonly IAuthService _auth;
     private readonly Action _onLoginSuccess;
     private readonly Action? _onCancel;
-    private readonly SynchronizationContext? _uiContext = SynchronizationContext.Current;
+    private readonly UiThreadDispatcher _dispatcher = new();
     private CancellationTokenSource? _qrCts;
+    private bool _disposed;
 
     [ObservableProperty]
     private string _username = string.Empty;
@@ -55,9 +57,20 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         CanCancel = onCancel is not null;
     }
 
-    [RelayCommand]
+    protected override void OnIsBusyChangedCore(bool value)
+    {
+        LoginCommand.NotifyCanExecuteChanged();
+        LoginViaQrCommand.NotifyCanExecuteChanged();
+    }
+
+    private bool CanStartLogin() => !IsBusy;
+
+    [RelayCommand(CanExecute = nameof(CanStartLogin))]
     private async Task LoginAsync(CancellationToken ct)
     {
+        if (IsBusy || _disposed)
+            return;
+
         ErrorMessage = null;
 
         if (string.IsNullOrWhiteSpace(Username))
@@ -78,6 +91,8 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         {
             var code = string.IsNullOrWhiteSpace(TwoFactorCode) ? null : TwoFactorCode;
             var result = await _auth.LoginAsync(Username, Password, code, ct);
+            if (_disposed)
+                return;
 
             switch (result.Type)
             {
@@ -116,13 +131,16 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanStartLogin))]
     private async Task LoginViaQrAsync(CancellationToken ct)
     {
+        if (IsBusy || _disposed)
+            return;
+
         ClearSensitiveInputs();
         ErrorMessage = null;
-        ReplaceQrCts(ct);
-        var linkedCt = _qrCts!.Token;
+        var qrCts = CtsHelper.Replace(ref _qrCts, ct);
+        var linkedCt = qrCts.Token;
 
         IsQrMode = true;
         IsBusy = true;
@@ -132,12 +150,19 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         {
             var result = await _auth.LoginViaQrAsync(url =>
             {
+                if (_disposed || linkedCt.IsCancellationRequested)
+                    return;
+
                 var pngBytes = GenerateQrPng(url);
-                if (_uiContext is not null && _uiContext != SynchronizationContext.Current)
-                    _uiContext.Post(_ => QrCodePngBytes = pngBytes, null);
-                else
-                    QrCodePngBytes = pngBytes;
+                _dispatcher.Post(() =>
+                {
+                    if (!_disposed && !linkedCt.IsCancellationRequested && IsQrMode)
+                        QrCodePngBytes = pngBytes;
+                });
             }, linkedCt);
+
+            if (_disposed || linkedCt.IsCancellationRequested)
+                return;
 
             if (result.Type == AuthResultType.Success)
             {
@@ -162,13 +187,14 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         finally
         {
             IsBusy = false;
+            CtsHelper.TryDisposeIfCurrent(ref _qrCts, qrCts);
         }
     }
 
     [RelayCommand]
     private void CancelQr()
     {
-        CancelAndDisposeQrCts();
+        CtsHelper.CancelAndDispose(ref _qrCts);
         IsQrMode = false;
         QrCodePngBytes = null;
         StatusText = null;
@@ -178,7 +204,7 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
     private void CancelLogin()
     {
         ClearSensitiveInputs();
-        CancelAndDisposeQrCts();
+        CtsHelper.CancelAndDispose(ref _qrCts);
         _onCancel?.Invoke();
     }
 
@@ -188,25 +214,14 @@ public partial class LoginViewModel : ViewModelBase, IDisposable
         TwoFactorCode = string.Empty;
     }
 
-    private void ReplaceQrCts(CancellationToken ct)
-    {
-        CancelAndDisposeQrCts();
-        _qrCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-    }
-
-    private void CancelAndDisposeQrCts()
-    {
-        var old = _qrCts;
-        _qrCts = null;
-        if (old is null) return;
-        try { old.Cancel(); } catch { }
-        old.Dispose();
-    }
-
     public void Dispose()
     {
+        if (_disposed)
+            return;
+
+        _disposed = true;
         ClearSensitiveInputs();
-        CancelAndDisposeQrCts();
+        CtsHelper.CancelAndDispose(ref _qrCts);
     }
 
     private static byte[] GenerateQrPng(string url)

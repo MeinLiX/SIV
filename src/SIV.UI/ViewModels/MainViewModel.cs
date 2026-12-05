@@ -3,11 +3,11 @@ using CommunityToolkit.Mvvm.Input;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.UI.Services;
-using System.Reflection;
+using SIV.UI.Utilities;
 
 namespace SIV.UI.ViewModels;
 
-public partial class MainViewModel : ViewModelBase
+public partial class MainViewModel : ViewModelBase, IDisposable
 {
     private readonly IAuthService _auth;
     private readonly IGCServiceFactory _gcFactory;
@@ -16,6 +16,8 @@ public partial class MainViewModel : ViewModelBase
     private readonly INavigationService _navigation;
     private readonly IUpdateService _updateService;
     private UpdateInfo? _pendingUpdate;
+    private int _loginTransitionInProgress;
+    private bool _disposed;
 
     [ObservableProperty]
     private ViewModelBase? _currentView;
@@ -41,9 +43,9 @@ public partial class MainViewModel : ViewModelBase
     [ObservableProperty]
     private string _updateVersion = string.Empty;
 
-    public string CurrentVersion { get; } = System.Reflection.Assembly.GetEntryAssembly()
-        ?.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>()
-        ?.InformationalVersion?.Split('+')[0] ?? "0.0.0";
+    public string CurrentVersion { get; } = AppVersionHelper.CurrentVersion;
+
+    public bool ShowUpdateButton => _settingsService.ShowUpdateButton;
 
     public override string Title => "SIV — Steam Inventory Viewer";
 
@@ -62,7 +64,7 @@ public partial class MainViewModel : ViewModelBase
         _navigation = navigation;
         _updateService = updateService;
 
-        _navigation.NavigationChanged += () => OnNavigationChanged();
+        _navigation.NavigationChanged += OnNavigationChanged;
 
         _ = ShowStartScreenAsync();
         _ = CheckForUpdateAsync();
@@ -73,6 +75,9 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             var accounts = await _auth.GetSavedAccountsAsync();
+            if (_disposed)
+                return;
+
             if (accounts.Count > 0)
                 ShowAccountPicker();
             else
@@ -80,6 +85,9 @@ public partial class MainViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
+            if (_disposed)
+                return;
+
             ErrorMessage = ex.Message;
             ShowLogin();
         }
@@ -90,7 +98,7 @@ public partial class MainViewModel : ViewModelBase
         var pickerVm = new AccountPickerViewModel(
             _auth,
             onAddAccount: () => ShowLogin(canCancel: true),
-            onAccountExpired: (accountName) => ShowLogin(canCancel: true, prefillUsername: accountName),
+            onAccountExpired: accountName => ShowLogin(canCancel: true, prefillUsername: accountName),
             onLoginSuccess: OnLoginSuccess);
         _navigation.ClearHistory();
         _navigation.NavigateTo(pickerVm);
@@ -106,6 +114,9 @@ public partial class MainViewModel : ViewModelBase
 
     private void OnLoginSuccess()
     {
+        if (_disposed || Interlocked.Exchange(ref _loginTransitionInProgress, 1) != 0)
+            return;
+
         _ = OnLoginSuccessAsync();
     }
 
@@ -119,18 +130,21 @@ public partial class MainViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            ErrorMessage = ex.Message;
+            if (!_disposed)
+                ErrorMessage = ex.Message;
         }
         finally
         {
-            ShowGameSelector();
+            Interlocked.Exchange(ref _loginTransitionInProgress, 0);
+            if (!_disposed && IsLoggedIn)
+                ShowGameSelector();
         }
     }
 
     private async Task LoadProfileAsync()
     {
         var profile = await _auth.FetchProfileAsync();
-        if (profile is not null)
+        if (!_disposed && profile is not null)
         {
             PlayerName = profile.DisplayName;
             PlayerAvatarUrl = profile.AvatarUrl;
@@ -173,13 +187,26 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private async Task LogoutAsync()
     {
-        await _auth.LogoutAsync();
-        LoggedOut?.Invoke();
-        IsLoggedIn = false;
-        SteamId = null;
-        PlayerName = string.Empty;
-        PlayerAvatarUrl = string.Empty;
-        ShowAccountPicker();
+        try
+        {
+            await _auth.LogoutAsync();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed)
+                ErrorMessage = ex.Message;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _loginTransitionInProgress, 0);
+            LoggedOut?.Invoke();
+            IsLoggedIn = false;
+            SteamId = null;
+            PlayerName = string.Empty;
+            PlayerAvatarUrl = string.Empty;
+            if (!_disposed)
+                ShowAccountPicker();
+        }
     }
 
     private void OnNavigationChanged()
@@ -193,7 +220,7 @@ public partial class MainViewModel : ViewModelBase
         try
         {
             var update = await _updateService.CheckForUpdateAsync();
-            if (update is not null)
+            if (!_disposed && update is not null)
             {
                 _pendingUpdate = update;
                 UpdateVersion = update.NewVersion;
@@ -209,9 +236,22 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand]
     private void InstallUpdate()
     {
-        if (_pendingUpdate is null) return;
+        if (_pendingUpdate is null)
+            return;
+
         _updateService.LaunchUpdater(_pendingUpdate);
         RequestAppExit?.Invoke();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _navigation.NavigationChanged -= OnNavigationChanged;
+        LoggedOut = null;
+        RequestAppExit = null;
     }
 
     /// <summary>

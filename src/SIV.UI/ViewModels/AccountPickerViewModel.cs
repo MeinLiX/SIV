@@ -84,8 +84,16 @@ public partial class AccountPickerViewModel : ViewModelBase
     [RelayCommand]
     private async Task RemoveAccountAsync(SavedAccount account)
     {
-        await _auth.RemoveAccountAsync(account.AccountName);
-        Accounts.Remove(account);
+        ErrorMessage = null;
+        try
+        {
+            await _auth.RemoveAccountAsync(account.AccountName);
+            Accounts.Remove(account);
+        }
+        catch (Exception ex)
+        {
+            ErrorMessage = ex.Message;
+        }
     }
 
     [RelayCommand]

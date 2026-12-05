@@ -1,14 +1,17 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using SIV.Application.Interfaces;
+using SIV.UI.Services;
 using System.Collections.ObjectModel;
 
 namespace SIV.UI.ViewModels;
 
-public partial class GameSelectorViewModel : ViewModelBase
+public partial class GameSelectorViewModel : ViewModelBase, IDisposable
 {
     private readonly IGCServiceFactory _gcFactory;
     private readonly Action<uint> _onGameSelected;
+    private CancellationTokenSource? _loadCts = new();
+    private bool _disposed;
 
     [ObservableProperty]
     private ObservableCollection<GameViewModel> _games = [];
@@ -23,7 +26,8 @@ public partial class GameSelectorViewModel : ViewModelBase
         _gcFactory = gcFactory;
         _onGameSelected = onGameSelected;
         LoadGames();
-        _ = LoadItemCountsAsync();
+        if (_loadCts is not null)
+            _ = LoadItemCountsAsync(_loadCts.Token);
     }
 
     private void LoadGames()
@@ -38,18 +42,28 @@ public partial class GameSelectorViewModel : ViewModelBase
             SelectedGame = Games[0];
     }
 
-    private async Task LoadItemCountsAsync()
+    private async Task LoadItemCountsAsync(CancellationToken ct)
     {
         foreach (var game in Games)
         {
+            if (_disposed || ct.IsCancellationRequested)
+                return;
+
             game.IsLoadingCount = true;
             try
             {
                 var def = _gcFactory.SupportedGames.FirstOrDefault(d => d.AppId == game.AppId);
-                if (def is null) continue;
+                if (def is null)
+                    continue;
 
                 var service = _gcFactory.Create(def);
-                game.ItemCount = await service.GetInventoryCountAsync();
+                var count = await service.GetInventoryCountAsync(ct);
+                if (!_disposed && !ct.IsCancellationRequested)
+                    game.ItemCount = count;
+            }
+            catch (OperationCanceledException)
+            {
+                return;
             }
             catch
             {
@@ -69,9 +83,21 @@ public partial class GameSelectorViewModel : ViewModelBase
     [RelayCommand(CanExecute = nameof(CanSelectGame))]
     private void SelectGame()
     {
-        if (SelectedGame is not null)
-            _onGameSelected(SelectedGame.AppId);
+        if (SelectedGame is null)
+            return;
+
+        CtsHelper.CancelAndDispose(ref _loadCts);
+        _onGameSelected(SelectedGame.AppId);
     }
 
     private bool CanSelectGame() => SelectedGame is not null;
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        CtsHelper.CancelAndDispose(ref _loadCts);
+    }
 }

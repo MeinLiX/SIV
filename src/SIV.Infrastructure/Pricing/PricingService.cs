@@ -177,50 +177,47 @@ public sealed class PricingService : IPricingService, IDisposable
                                 else
                                     failed++;
 
-                                _lastProgress = new PriceFetchProgress(
+                                var progress = new PriceFetchProgress(
                                     total,
                                     fetched,
                                     failed,
                                     SessionStatus.InProgress,
                                     null);
+                                _lastProgress = progress;
+                                EmitProgress(progress);
                             }
-
-                            EmitProgress(_lastProgress);
                         }
                     }, ct);
                 }
 
                 await Task.WhenAll(pumps).ConfigureAwait(false);
 
-                PriceFetchProgress completed;
                 lock (_progressLock)
                 {
-                    completed = new PriceFetchProgress(
+                    var completed = new PriceFetchProgress(
                         total,
                         fetched,
                         failed,
                         SessionStatus.Completed,
                         failed > 0 ? $"{failed} item(s) couldn't be priced" : null);
                     _lastProgress = completed;
+                    EmitProgress(completed);
                 }
-
-                EmitProgress(completed);
             }
             catch (OperationCanceledException)
             {
-                PriceFetchProgress cancelled;
                 lock (_progressLock)
                 {
-                    cancelled = new PriceFetchProgress(
+                    var cancelled = new PriceFetchProgress(
                         total,
                         fetched,
                         failed,
                         SessionStatus.Paused,
                         "Price fetch cancelled");
                     _lastProgress = cancelled;
+                    EmitProgress(cancelled);
                 }
 
-                EmitProgress(cancelled);
                 throw;
             }
         }
@@ -311,8 +308,10 @@ public sealed class PricingService : IPricingService, IDisposable
     private void UpdateProgress(PriceFetchProgress progress)
     {
         lock (_progressLock)
+        {
             _lastProgress = progress;
-        EmitProgress(progress);
+            EmitProgress(progress);
+        }
     }
 
     private void EmitProgress(PriceFetchProgress progress)

@@ -62,6 +62,10 @@ public partial class SortState : ObservableObject
 
     public string DisplayText => $"{Field} {(Direction == SortDirection.Ascending ? "↑" : "↓")}";
 
+    public event Action? SortChanged;
+
+    private bool _suppressNotifications;
+
     public SortState()
     {
         _selectedOption = AllOptions[0];
@@ -69,13 +73,22 @@ public partial class SortState : ObservableObject
 
     partial void OnSelectedOptionChanged(SortOption value)
     {
-        if (value is null || _suppressSelectedChange) return;
+        if (value is null || _suppressNotifications) return;
         var newField = value.Field;
         if (Field == newField) return;
-        Field = newField;
-        Direction = newField is SortField.Newest or SortField.Rarity or SortField.Price or SortField.Quantity
-            ? SortDirection.Descending
-            : SortDirection.Ascending;
+
+        _suppressNotifications = true;
+        try
+        {
+            Field = newField;
+            Direction = DefaultDirectionFor(newField);
+        }
+        finally
+        {
+            _suppressNotifications = false;
+        }
+
+        SortChanged?.Invoke();
     }
 
     public void ToggleDirection()
@@ -83,28 +96,48 @@ public partial class SortState : ObservableObject
         Direction = Direction == SortDirection.Ascending ? SortDirection.Descending : SortDirection.Ascending;
     }
 
-    private bool _suppressSelectedChange;
-
     public void Toggle(SortField field)
     {
-        if (Field == field)
-            Direction = Direction == SortDirection.Ascending ? SortDirection.Descending : SortDirection.Ascending;
-        else
+        _suppressNotifications = true;
+        try
         {
-            Field = field;
-            Direction = field is SortField.Newest or SortField.Rarity or SortField.Price or SortField.Quantity
-                ? SortDirection.Descending
-                : SortDirection.Ascending;
+            if (Field == field)
+            {
+                Direction = Direction == SortDirection.Ascending ? SortDirection.Descending : SortDirection.Ascending;
+            }
+            else
+            {
+                Field = field;
+                Direction = DefaultDirectionFor(field);
+            }
+
+            SelectedOption = AllOptions.First(o => o.Field == Field);
         }
-        _suppressSelectedChange = true;
-        SelectedOption = AllOptions.First(o => o.Field == Field);
-        _suppressSelectedChange = false;
+        finally
+        {
+            _suppressNotifications = false;
+        }
+
+        SortChanged?.Invoke();
     }
 
-    partial void OnFieldChanged(SortField value) => OnPropertyChanged(nameof(DisplayText));
+    partial void OnFieldChanged(SortField value)
+    {
+        OnPropertyChanged(nameof(DisplayText));
+        if (!_suppressNotifications)
+            SortChanged?.Invoke();
+    }
+
     partial void OnDirectionChanged(SortDirection value)
     {
         OnPropertyChanged(nameof(DisplayText));
         OnPropertyChanged(nameof(DirectionGlyph));
+        if (!_suppressNotifications)
+            SortChanged?.Invoke();
     }
+
+    private static SortDirection DefaultDirectionFor(SortField field) =>
+        field is SortField.Newest or SortField.Rarity or SortField.Price or SortField.Quantity
+            ? SortDirection.Descending
+            : SortDirection.Ascending;
 }

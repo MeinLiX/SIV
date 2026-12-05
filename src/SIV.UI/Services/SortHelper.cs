@@ -7,6 +7,19 @@ public static class SortHelper
     public static IEnumerable<InventoryItemViewModel> SortItems(
         IEnumerable<InventoryItemViewModel> items, SortState sort)
     {
+        if (sort.Field == SortField.Quantity)
+        {
+            var list = items as IReadOnlyCollection<InventoryItemViewModel> ?? items.ToList();
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in list)
+            {
+                var key = GetQuantityKey(item);
+                counts[key] = counts.TryGetValue(key, out var count) ? count + 1 : 1;
+            }
+
+            return OrderBy(list, i => counts[GetQuantityKey(i)], sort.Direction);
+        }
+
         return sort.Field switch
         {
             SortField.Newest => OrderBy(items, i => i.NewestSortKey, sort.Direction),
@@ -14,7 +27,7 @@ public static class SortHelper
             SortField.Type => OrderBy(items, i => i.BaseName, sort.Direction, StringComparer.OrdinalIgnoreCase),
             SortField.Price => OrderBy(items, i => i.PriceUsd ?? 0, sort.Direction),
             SortField.Float => OrderBy(items, i => i.PaintWear, sort.Direction),
-            _ => OrderBy(items, i => i.Name, sort.Direction, StringComparer.OrdinalIgnoreCase),
+            SortField.Name or _ => OrderBy(items, i => i.Name, sort.Direction, StringComparer.OrdinalIgnoreCase),
         };
     }
 
@@ -29,8 +42,17 @@ public static class SortHelper
             SortField.Type => OrderBy(groups, g => g.Items.FirstOrDefault()?.BaseName ?? "", sort.Direction, StringComparer.OrdinalIgnoreCase),
             SortField.Price => OrderBy(groups, g => g.TotalPriceUsd ?? 0, sort.Direction),
             SortField.Float => OrderBy(groups, g => g.Items.FirstOrDefault()?.PaintWear ?? 0, sort.Direction),
-            _ => OrderBy(groups, g => g.Name, sort.Direction, StringComparer.OrdinalIgnoreCase),
+            SortField.Name or _ => OrderBy(groups, g => g.Name, sort.Direction, StringComparer.OrdinalIgnoreCase),
         };
+    }
+
+    private static string GetQuantityKey(InventoryItemViewModel item)
+    {
+        if (!string.IsNullOrEmpty(item.Source.GroupKey))
+            return item.Source.GroupKey;
+        if (!string.IsNullOrEmpty(item.MarketHashName))
+            return item.MarketHashName;
+        return item.Name;
     }
 
     private static IOrderedEnumerable<InventoryItemViewModel> OrderBy<TKey>(
@@ -40,7 +62,10 @@ public static class SortHelper
         var ordered = direction == SortDirection.Ascending
             ? (comparer is not null ? source.OrderBy(keySelector, comparer) : source.OrderBy(keySelector))
             : (comparer is not null ? source.OrderByDescending(keySelector, comparer) : source.OrderByDescending(keySelector));
-        return ordered.ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase);
+        return ordered
+            .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(i => i.PaintWear)
+            .ThenBy(i => i.Id);
     }
 
     private static IOrderedEnumerable<InventoryGroupViewModel> OrderBy<TKey>(
@@ -50,6 +75,9 @@ public static class SortHelper
         var ordered = direction == SortDirection.Ascending
             ? (comparer is not null ? source.OrderBy(keySelector, comparer) : source.OrderBy(keySelector))
             : (comparer is not null ? source.OrderByDescending(keySelector, comparer) : source.OrderByDescending(keySelector));
-        return ordered.ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase);
+        return ordered
+            .ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(g => g.MarketHashName, StringComparer.OrdinalIgnoreCase)
+            .ThenByDescending(g => g.Count);
     }
 }

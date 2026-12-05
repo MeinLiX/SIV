@@ -2,7 +2,7 @@ using SIV.UI.ViewModels;
 
 namespace SIV.UI.Services;
 
-public sealed class NavigationService : INavigationService
+public sealed class NavigationService : INavigationService, IDisposable
 {
     private readonly Stack<ViewModelBase> _history = new();
 
@@ -34,6 +34,17 @@ public sealed class NavigationService : INavigationService
 
     public void ClearHistory()
     {
+        ClearAndDisposeAll(notify: true);
+    }
+
+    public void Dispose()
+    {
+        NavigationChanged = null;
+        ClearAndDisposeAll(notify: false);
+    }
+
+    private void ClearAndDisposeAll(bool notify)
+    {
         var toDispose = new List<IDisposable>();
         if (CurrentView is IDisposable currentDisposable)
             toDispose.Add(currentDisposable);
@@ -45,7 +56,8 @@ public sealed class NavigationService : INavigationService
         }
 
         CurrentView = null;
-        NavigationChanged?.Invoke();
+        if (notify)
+            NavigationChanged?.Invoke();
 
         foreach (var d in toDispose)
             d.Dispose();

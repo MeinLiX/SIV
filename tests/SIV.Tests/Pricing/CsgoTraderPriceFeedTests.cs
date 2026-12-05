@@ -95,8 +95,10 @@ public class CsgoTraderPriceFeedTests : IDisposable
             Assert.Equal(1, httpCalls);
         }
 
-        // Fresh disk cache on new instance -> no HTTP call
-        File.SetLastWriteTimeUtc(Path.Combine(_tempDir, "csgotrader_steam.json"), now);
+        // Fresh compressed disk cache on new instance -> no HTTP call
+        var cachedFile = Path.Combine(_tempDir, "csgotrader_steam.json.gz");
+        Assert.True(File.Exists(cachedFile));
+        File.SetLastWriteTimeUtc(cachedFile, now);
         using (var feed2 = new CsgoTraderPriceFeed(_tempDir, http, NullLogger<CsgoTraderPriceFeed>.Instance, () => now.AddHours(1), TimeSpan.FromHours(6)))
         {
             Assert.True(await feed2.EnsureLoadedAsync());

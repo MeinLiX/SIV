@@ -5,12 +5,15 @@ using SIV.App.Converters;
 using SIV.Application.Interfaces;
 using SIV.Domain.Games;
 using SIV.Infrastructure.Cache;
+using SIV.Infrastructure.Caching;
+using SIV.Infrastructure.Http;
 using SIV.Infrastructure.Persistence;
 using SIV.Infrastructure.Pricing;
 using SIV.Infrastructure.Security;
 using SIV.Infrastructure.Settings;
 using SIV.Infrastructure.Steam;
 using SIV.Infrastructure.Steam.GC;
+using SIV.Infrastructure.Storage;
 using SIV.Infrastructure.Update;
 using SIV.UI.Services;
 using SIV.UI.ViewModels;
@@ -25,12 +28,9 @@ public static class ServiceCollectionExtensions
     {
         var services = new ServiceCollection();
 
-        var appDataPath = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV");
-        Directory.CreateDirectory(appDataPath);
-        var dbPath = Path.Combine(appDataPath, "siv.db");
-        var logPath = Path.Combine(appDataPath, "logs", "siv-.log");
-        Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+        var appPaths = new AppDataPaths();
+        appPaths.EnsureBaseDirectories();
+        var logPath = Path.Combine(appPaths.LogsDir, "siv-.log");
 
 #if DEBUG
         Log.Logger = new LoggerConfiguration()
@@ -52,9 +52,25 @@ public static class ServiceCollectionExtensions
             builder.AddSerilog(dispose: true);
         });
 
-        var priceRepository = new PriceRepository($"Data Source={dbPath}");
-        priceRepository.Initialize();
-        services.AddSingleton<IPriceRepository>(priceRepository);
+        services.AddSingleton<IAppPaths>(appPaths);
+        services.AddSingleton<SivHttpClientFactory>();
+        services.AddSingleton<ConditionalHttpFileCache>();
+
+        services.AddSingleton<JsonSettingsService>(sp =>
+        {
+            var settings = new JsonSettingsService(sp.GetRequiredService<IAppPaths>());
+            settings.Load();
+            return settings;
+        });
+        services.AddSingleton<ISettingsService>(sp => sp.GetRequiredService<JsonSettingsService>());
+
+        services.AddSingleton<PriceRepository>(sp =>
+        {
+            var repo = new PriceRepository(sp.GetRequiredService<IAppPaths>());
+            repo.Initialize();
+            return repo;
+        });
+        services.AddSingleton<IPriceRepository>(sp => sp.GetRequiredService<PriceRepository>());
 
         services.AddSingleton<SteamConnectionService>();
         services.AddSingleton<SteamWebSession>();
@@ -62,25 +78,24 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IAuthService, AuthService>();
 
         services.AddSingleton<IGameDefinition, CS2GameDefinition>();
+        services.AddSingleton<CS2IconIndex>();
         services.AddSingleton<IItemDefinitionProvider, CS2ItemDefinitionProvider>();
         services.AddSingleton<IGCServiceFactory, GCServiceFactory>();
         services.AddSingleton<IInventoryService, InventoryService>();
 
         services.AddSingleton<ISteamMarketRateLimiter>(sp =>
             new AdaptiveRateLimiter(sp.GetRequiredService<ISettingsService>()));
-        services.AddSingleton(sp =>
-            new CsgoTraderPriceFeed(Path.Combine(appDataPath, "cache"),
+        services.AddSingleton<CsgoTraderPriceFeed>(sp =>
+            new CsgoTraderPriceFeed(
+                sp.GetRequiredService<IAppPaths>(),
+                sp.GetRequiredService<SivHttpClientFactory>(),
+                sp.GetRequiredService<ConditionalHttpFileCache>(),
                 sp.GetRequiredService<ILogger<CsgoTraderPriceFeed>>()));
         services.AddSingleton<IPriceProvider, SteamMarketPriceProvider>();
         services.AddSingleton<IPricingService, PricingService>();
 
-        var settingsService = new JsonSettingsService(appDataPath);
-        settingsService.Load();
-        services.AddSingleton<ISettingsService>(settingsService);
-
-        services.AddSingleton<IIconCacheService>(sp =>
-            new IconCacheService(appDataPath, sp.GetRequiredService<ISettingsService>(),
-                sp.GetRequiredService<ILogger<IconCacheService>>()));
+        services.AddSingleton<IIconCacheService, IconCacheService>();
+        services.AddSingleton<ICacheManagementService, CacheManagementService>();
 
         services.AddSingleton<INavigationService, NavigationService>();
 

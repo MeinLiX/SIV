@@ -1,7 +1,10 @@
 using Microsoft.Extensions.Logging;
+using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
+using SIV.Application.Validation;
+using SIV.Infrastructure.Http;
+using SIV.Infrastructure.Storage;
 using System.Collections.Concurrent;
-using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Channels;
@@ -15,6 +18,8 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
     private const long MaxIconDownloadBytes = 5L * 1024 * 1024;    // 5 MB
     private const int DefaultMaxCacheFiles = 10_000;
     private const int EvictionCheckInterval = 100;
+    private const int MaxQueuedDownloads = 2_000;
+    private const int MaxMissingUrls = 10_000;
 
     private readonly string _cacheDir;
     private readonly ISettingsService _settings;
@@ -24,13 +29,18 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
     private readonly bool _ownsHttpClient;
     private readonly HttpClient _http;
 
-    // In-memory indexes so UI-thread GetCachedPath never runs File.Exists or repeated SHA256.
+    // In-memory indexes so UI-thread misses never run File.Exists or repeated SHA256.
     private readonly ConcurrentDictionary<string, string> _urlToPath = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _missingUrls = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _existingFileNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _lastAccessTicks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queued = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Channel<string> _channel = Channel.CreateUnbounded<string>(
-        new UnboundedChannelOptions { SingleReader = false });
+    private readonly Channel<string> _channel = Channel.CreateBounded<string>(
+        new BoundedChannelOptions(MaxQueuedDownloads)
+        {
+            SingleReader = false,
+            FullMode = BoundedChannelFullMode.DropWrite
+        });
     private readonly CancellationTokenSource _cts = new();
     private readonly Task[] _workers;
 
@@ -40,11 +50,28 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
 
     public bool IsEnabled => _settings.EnableIconCache;
 
+    public IconCacheService(
+        IAppPaths paths,
+        ISettingsService settings,
+        SivHttpClientFactory httpFactory,
+        ILogger<IconCacheService> logger)
+        : this(
+            (paths ?? throw new ArgumentNullException(nameof(paths))).IconCacheDir,
+            settings,
+            logger,
+            (httpFactory ?? throw new ArgumentNullException(nameof(httpFactory))).NoRedirectClient,
+            ownsHttpClient: false,
+            DefaultMaxCacheBytes,
+            DefaultMaxCacheFiles)
+    {
+    }
+
     public IconCacheService(string appDataPath, ISettingsService settings, ILogger<IconCacheService> logger)
         : this(appDataPath, settings, logger, httpClient: null, DefaultMaxCacheBytes, DefaultMaxCacheFiles)
     {
     }
 
+    // Preserved internal signature for IconCacheAndStorageAndUpdateTests reflection coverage.
     internal IconCacheService(
         string appDataPath,
         ISettingsService settings,
@@ -52,38 +79,40 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         HttpClient? httpClient,
         long maxCacheBytes = DefaultMaxCacheBytes,
         int maxCacheFiles = DefaultMaxCacheFiles)
+        : this(
+            Path.Combine(appDataPath, "cache_assets"),
+            settings,
+            logger,
+            httpClient ?? CreateDedicatedHttpClient(),
+            ownsHttpClient: httpClient is null,
+            maxCacheBytes,
+            maxCacheFiles)
     {
-        _cacheDir = Path.Combine(appDataPath, "cache_assets");
+    }
+
+    private IconCacheService(
+        string cacheDir,
+        ISettingsService settings,
+        ILogger<IconCacheService> logger,
+        HttpClient httpClient,
+        bool ownsHttpClient,
+        long maxCacheBytes,
+        int maxCacheFiles)
+    {
+        _cacheDir = cacheDir;
         _settings = settings;
         _logger = logger;
+        _http = httpClient;
+        _ownsHttpClient = ownsHttpClient;
         _maxCacheBytes = maxCacheBytes;
         _maxCacheFiles = maxCacheFiles;
 
-        if (httpClient is not null)
-        {
-            _http = httpClient;
-            _ownsHttpClient = false;
-        }
-        else
-        {
-            var handler = new SocketsHttpHandler
-            {
-                PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-                AutomaticDecompression = DecompressionMethods.All,
-                MaxConnectionsPerServer = DownloadConcurrency
-            };
-            _http = new HttpClient(handler, disposeHandler: true)
-            {
-                Timeout = TimeSpan.FromSeconds(30)
-            };
-            _ownsHttpClient = true;
-        }
-
         InitializeCacheDirectory();
 
+        var workerCt = _cts.Token;
         _workers = new Task[DownloadConcurrency];
         for (var i = 0; i < DownloadConcurrency; i++)
-            _workers[i] = Task.Run(() => ProcessDownloadsAsync(_cts.Token));
+            _workers[i] = Task.Run(() => ProcessDownloadsAsync(workerCt));
     }
 
     public string? GetCachedPath(string httpUrl)
@@ -94,7 +123,17 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
             return null;
 
         if (_urlToPath.TryGetValue(httpUrl, out var cachedPath))
-            return cachedPath;
+        {
+            if (File.Exists(cachedPath))
+            {
+                _lastAccessTicks[Path.GetFileName(cachedPath)] = DateTime.UtcNow.Ticks;
+                return cachedPath;
+            }
+
+            // Self-heal if cached icon was deleted externally on disk.
+            RemoveStaleEntry(httpUrl, Path.GetFileName(cachedPath));
+            return null;
+        }
 
         if (_missingUrls.ContainsKey(httpUrl))
             return null;
@@ -103,11 +142,18 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         if (_existingFileNames.ContainsKey(fileName))
         {
             var fullPath = Path.Combine(_cacheDir, fileName);
-            _urlToPath.TryAdd(httpUrl, fullPath);
-            return fullPath;
+            if (File.Exists(fullPath))
+            {
+                _urlToPath.TryAdd(httpUrl, fullPath);
+                _lastAccessTicks[fileName] = DateTime.UtcNow.Ticks;
+                return fullPath;
+            }
+
+            RemoveStaleEntry(httpUrl, fileName);
+            return null;
         }
 
-        _missingUrls.TryAdd(httpUrl, 0);
+        RecordMissingUrl(httpUrl);
         return null;
     }
 
@@ -124,23 +170,90 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         if (!_queued.TryAdd(httpUrl, 0))
             return;
 
-        _channel.Writer.TryWrite(httpUrl);
+        if (!_channel.Writer.TryWrite(httpUrl))
+            _queued.TryRemove(httpUrl, out _);
+    }
+
+    public void InvalidateUrl(string httpUrl)
+    {
+        if (string.IsNullOrWhiteSpace(httpUrl))
+            return;
+
+        var fileName = ComputeFileName(httpUrl);
+        _urlToPath.TryRemove(httpUrl, out _);
+        _missingUrls.TryRemove(httpUrl, out _);
+        _queued.TryRemove(httpUrl, out _);
+
+        var fullPath = Path.Combine(_cacheDir, fileName);
+        if (!File.Exists(fullPath))
+        {
+            _existingFileNames.TryRemove(fileName, out _);
+            _lastAccessTicks.TryRemove(fileName, out _);
+        }
+    }
+
+    public Task ClearAsync(CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            while (_channel.Reader.TryRead(out _))
+            {
+            }
+
+            _urlToPath.Clear();
+            _missingUrls.Clear();
+            _existingFileNames.Clear();
+            _lastAccessTicks.Clear();
+            _queued.Clear();
+            Interlocked.Exchange(ref _writesSinceEviction, 0);
+
+            if (!Directory.Exists(_cacheDir))
+                return;
+
+            foreach (var path in Directory.EnumerateFiles(_cacheDir))
+            {
+                ct.ThrowIfCancellationRequested();
+                var name = Path.GetFileName(path);
+                if (name.EndsWith(".png", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                {
+                    AtomicFileWriter.TryDeleteFile(path);
+                }
+            }
+        }, ct);
+    }
+
+    public Task<CacheAreaStats> GetStatsAsync(CancellationToken ct = default)
+    {
+        return Task.Run(() =>
+        {
+            if (!Directory.Exists(_cacheDir))
+                return new CacheAreaStats(0, 0);
+
+            var count = 0;
+            long totalBytes = 0;
+            foreach (var path in Directory.EnumerateFiles(_cacheDir, "*.png"))
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (!info.Exists)
+                        continue;
+                    count++;
+                    totalBytes += info.Length;
+                }
+                catch
+                {
+                }
+            }
+
+            return new CacheAreaStats(count, totalBytes);
+        }, ct);
     }
 
     internal static bool IsAllowedIconUrl(string? url)
-    {
-        if (string.IsNullOrWhiteSpace(url)
-            || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
-            return false;
-
-        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        var host = uri.Host;
-        return host.Equals("steamstatic.com", StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith(".steamstatic.com", StringComparison.OrdinalIgnoreCase)
-            || host.Equals("steamcdn-a.akamaihd.net", StringComparison.OrdinalIgnoreCase);
-    }
+        => SteamCdnUrl.IsAllowed(url);
 
     internal static bool IsValidImagePayload(ReadOnlySpan<byte> bytes)
     {
@@ -175,23 +288,30 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         try
         {
             Directory.CreateDirectory(_cacheDir);
-            var existingCount = 0;
+            AtomicFileWriter.CleanupStaleTempFiles(_cacheDir);
 
-            foreach (var entry in Directory.EnumerateFiles(_cacheDir))
+            var existingCount = 0;
+            long existingBytes = 0;
+
+            foreach (var entry in Directory.EnumerateFiles(_cacheDir, "*.png"))
             {
-                var name = Path.GetFileName(entry);
-                if (name.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                try
                 {
-                    _existingFileNames.TryAdd(name, 0);
+                    var info = new FileInfo(entry);
+                    if (!info.Exists)
+                        continue;
+
+                    _existingFileNames.TryAdd(info.Name, 0);
+                    _lastAccessTicks.TryAdd(info.Name, info.LastWriteTimeUtc.Ticks);
                     existingCount++;
+                    existingBytes += info.Length;
                 }
-                else if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                catch
                 {
-                    TryDeleteFile(entry);
                 }
             }
 
-            if (existingCount > _maxCacheFiles)
+            if (existingCount > _maxCacheFiles || existingBytes > _maxCacheBytes)
                 TriggerBackgroundEviction();
         }
         catch (Exception ex)
@@ -209,38 +329,46 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
                 var fileName = ComputeFileName(url);
                 var filePath = Path.Combine(_cacheDir, fileName);
 
-                if (_existingFileNames.ContainsKey(fileName))
+                if (_existingFileNames.ContainsKey(fileName) && File.Exists(filePath))
                 {
                     _urlToPath[url] = filePath;
+                    _lastAccessTicks[fileName] = DateTime.UtcNow.Ticks;
                     _missingUrls.TryRemove(url, out _);
+                    _queued.TryRemove(url, out _);
                     continue;
                 }
 
-                string? tempPath = null;
                 try
                 {
-                    using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                    if (!response.IsSuccessStatusCode)
+                    using var response = await ValidatedRedirectSender.SendGetAsync(
+                        _http,
+                        url,
+                        static candidate => SteamCdnUrl.TryValidate(candidate, out var uri) ? uri : null,
+                        maxRedirects: ValidatedRedirectSender.DefaultMaxRedirects,
+                        logger: _logger,
+                        ct: ct).ConfigureAwait(false);
+
+                    if (response is null || !response.IsSuccessStatusCode)
                     {
                         _queued.TryRemove(url, out _);
                         continue;
                     }
 
-                    var bytes = await BoundedHttpReader.ReadBytesAsync(response.Content, MaxIconDownloadBytes, ct).ConfigureAwait(false);
+                    var bytes = await BoundedHttpReader.ReadBytesAsync(response.Content, MaxIconDownloadBytes, ct)
+                        .ConfigureAwait(false);
                     if (bytes.Length == 0 || !IsValidImagePayload(bytes))
                     {
                         _queued.TryRemove(url, out _);
                         continue;
                     }
 
-                    tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
-                    await File.WriteAllBytesAsync(tempPath, bytes, ct).ConfigureAwait(false);
-                    File.Move(tempPath, filePath, overwrite: true);
-                    tempPath = null;
+                    await AtomicFileWriter.WriteAllBytesAsync(filePath, bytes, ct).ConfigureAwait(false);
 
                     _existingFileNames.TryAdd(fileName, 0);
+                    _lastAccessTicks[fileName] = DateTime.UtcNow.Ticks;
                     _urlToPath[url] = filePath;
                     _missingUrls.TryRemove(url, out _);
+                    _queued.TryRemove(url, out _);
 
                     if (Interlocked.Increment(ref _writesSinceEviction) >= EvictionCheckInterval)
                     {
@@ -250,14 +378,10 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    if (tempPath is not null)
-                        TryDeleteFile(tempPath);
                     break;
                 }
                 catch (Exception ex)
                 {
-                    if (tempPath is not null)
-                        TryDeleteFile(tempPath);
                     _queued.TryRemove(url, out _);
                     _logger.LogDebug(ex, "Failed to cache icon: {Url}", url);
                 }
@@ -276,11 +400,27 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         if (Interlocked.CompareExchange(ref _evictionRunning, 1, 0) != 0)
             return;
 
+        CancellationToken ct;
+        try
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                Interlocked.Exchange(ref _evictionRunning, 0);
+                return;
+            }
+            ct = _cts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref _evictionRunning, 0);
+            return;
+        }
+
         _ = Task.Run(() =>
         {
             try
             {
-                EvictIfNeeded(_cts.Token);
+                EvictIfNeeded(ct);
             }
             catch (OperationCanceledException)
             {
@@ -301,7 +441,7 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         if (!Directory.Exists(_cacheDir))
             return;
 
-        var files = new List<(string FullPath, string Name, long Length, DateTime LastWriteUtc)>();
+        var files = new List<(string FullPath, string Name, long Length, long LruTicks)>();
         long totalBytes = 0;
 
         foreach (var path in Directory.EnumerateFiles(_cacheDir, "*.png"))
@@ -312,7 +452,13 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
                 var info = new FileInfo(path);
                 if (!info.Exists)
                     continue;
-                files.Add((path, info.Name, info.Length, info.LastWriteTimeUtc));
+
+                var diskTicks = info.LastWriteTimeUtc.Ticks;
+                var lruTicks = _lastAccessTicks.TryGetValue(info.Name, out var accessTicks)
+                    ? Math.Max(diskTicks, accessTicks)
+                    : diskTicks;
+
+                files.Add((path, info.Name, info.Length, lruTicks));
                 totalBytes += info.Length;
             }
             catch
@@ -325,7 +471,7 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
 
         var targetBytes = (long)(_maxCacheBytes * 0.8);
         var targetFiles = (int)(_maxCacheFiles * 0.8);
-        files.Sort((a, b) => a.LastWriteUtc.CompareTo(b.LastWriteUtc));
+        files.Sort((a, b) => a.LruTicks.CompareTo(b.LruTicks));
 
         var evictedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var remainingFiles = files.Count;
@@ -336,11 +482,12 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
             if (remainingFiles <= targetFiles && totalBytes <= targetBytes)
                 break;
 
-            if (TryDeleteFile(file.FullPath))
+            if (AtomicFileWriter.TryDeleteFile(file.FullPath))
             {
                 totalBytes -= file.Length;
                 remainingFiles--;
                 _existingFileNames.TryRemove(file.Name, out _);
+                _lastAccessTicks.TryRemove(file.Name, out _);
                 evictedNames.Add(file.Name);
             }
         }
@@ -377,19 +524,29 @@ public sealed class IconCacheService : IIconCacheService, IDisposable
         return $"{Convert.ToHexStringLower(hash)}.png";
     }
 
-    private static bool TryDeleteFile(string path)
+    private void RemoveStaleEntry(string httpUrl, string fileName)
     {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
+        _urlToPath.TryRemove(httpUrl, out _);
+        _existingFileNames.TryRemove(fileName, out _);
+        _lastAccessTicks.TryRemove(fileName, out _);
+        _queued.TryRemove(httpUrl, out _);
     }
+
+    private void RecordMissingUrl(string httpUrl)
+    {
+        if (_missingUrls.Count >= MaxMissingUrls)
+            _missingUrls.Clear();
+
+        _missingUrls.TryAdd(httpUrl, 0);
+    }
+
+    private static HttpClient CreateDedicatedHttpClient()
+        => SivHttpClientFactory.CreateClient(
+            allowAutoRedirect: false,
+            userAgent: SivHttpClientFactory.SivUserAgent,
+            timeout: TimeSpan.FromSeconds(30),
+            maxConnectionsPerServer: DownloadConcurrency,
+            preferHttp2: false);
 
     public void Dispose()
     {

@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
 using SIV.Domain.Entities;
 using System.Globalization;
@@ -6,10 +7,11 @@ using System.Text;
 
 namespace SIV.Infrastructure.Persistence;
 
-public sealed class PriceRepository : IPriceRepository
+public sealed class PriceRepository : IPriceRepository, IDisposable
 {
     private const int SqliteInClauseChunkSize = 500;
-    private const string ConnectionPragmasSql = "PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
+    private const int DefaultCommandTimeoutSeconds = 5;
+    private const string WriteConnectionPragmasSql = "PRAGMA synchronous=NORMAL;";
     private const string UpsertSql = """
         INSERT INTO "Prices" ("MarketHashName", "PriceUSD", "Source", "RequestUrl", "UpdatedAt", "IsUnavailable")
         VALUES ($name, $price, $source, $url, $updatedAt, $isUnavailable)
@@ -22,10 +24,17 @@ public sealed class PriceRepository : IPriceRepository
         """;
 
     private readonly string _connectionString;
+    private readonly string _dataSourcePath;
+    private int _disposed;
 
     static PriceRepository()
     {
         SQLitePCL.Batteries_V2.Init();
+    }
+
+    public PriceRepository(IAppPaths paths)
+        : this((paths ?? throw new ArgumentNullException(nameof(paths))).DatabasePath)
+    {
     }
 
     public PriceRepository(string connectionStringOrPath)
@@ -33,9 +42,15 @@ public sealed class PriceRepository : IPriceRepository
         if (string.IsNullOrWhiteSpace(connectionStringOrPath))
             throw new ArgumentException("SQLite connection string or path cannot be empty.", nameof(connectionStringOrPath));
 
-        _connectionString = connectionStringOrPath.Contains('=', StringComparison.Ordinal)
-            ? connectionStringOrPath
-            : new SqliteConnectionStringBuilder { DataSource = connectionStringOrPath }.ToString();
+        var builder = connectionStringOrPath.Contains('=', StringComparison.Ordinal)
+            ? new SqliteConnectionStringBuilder(connectionStringOrPath)
+            : new SqliteConnectionStringBuilder { DataSource = connectionStringOrPath };
+
+        if (!connectionStringOrPath.Contains("Default Timeout", StringComparison.OrdinalIgnoreCase))
+            builder.DefaultTimeout = DefaultCommandTimeoutSeconds;
+
+        _connectionString = builder.ToString();
+        _dataSourcePath = builder.DataSource ?? string.Empty;
     }
 
     public void Initialize()
@@ -66,6 +81,7 @@ public sealed class PriceRepository : IPriceRepository
                     "IsUnavailable" INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS "IX_Prices_MarketHashName" ON "Prices" ("MarketHashName");
+                CREATE INDEX IF NOT EXISTS "IX_Prices_UpdatedAt" ON "Prices" ("UpdatedAt");
                 """;
             create.ExecuteNonQuery();
         }
@@ -99,7 +115,7 @@ public sealed class PriceRepository : IPriceRepository
         if (string.IsNullOrEmpty(marketHashName))
             return null;
 
-        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var conn = await OpenReadConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT "Id", "MarketHashName", "PriceUSD", "Source", "RequestUrl", "UpdatedAt", "IsUnavailable"
@@ -126,7 +142,7 @@ public sealed class PriceRepository : IPriceRepository
         if (distinct.Length == 0)
             return [];
 
-        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var conn = await OpenReadConnectionAsync(ct).ConfigureAwait(false);
         var results = new List<Price>(Math.Min(distinct.Length, 1024));
 
         for (var offset = 0; offset < distinct.Length; offset += SqliteInClauseChunkSize)
@@ -160,7 +176,7 @@ public sealed class PriceRepository : IPriceRepository
         if (string.IsNullOrEmpty(price.MarketHashName))
             return;
 
-        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var conn = await OpenWriteConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = CreateUpsertCommand(conn);
         BindPrice(cmd, price);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -182,9 +198,12 @@ public sealed class PriceRepository : IPriceRepository
         if (byName.Count == 0)
             return;
 
-        await using var conn = await OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        await using var conn = await OpenWriteConnectionAsync(ct).ConfigureAwait(false);
+        // BEGIN IMMEDIATE acquires the WAL write lock upfront (honoring busy_timeout) instead of
+        // risking immediate SQLITE_BUSY on a deferred read->write lock upgrade.
+        await using var tx = conn.BeginTransaction(deferred: false);
         await using var cmd = CreateUpsertCommand(conn, tx);
+        cmd.Prepare();
 
         foreach (var incoming in byName.Values)
         {
@@ -195,14 +214,94 @@ public sealed class PriceRepository : IPriceRepository
         await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken ct)
+    public async Task<int> PruneOlderThanAsync(DateTime cutoffUtc, CancellationToken ct = default)
+    {
+        var normalizedCutoff = cutoffUtc.Kind == DateTimeKind.Unspecified
+            ? DateTime.SpecifyKind(cutoffUtc, DateTimeKind.Utc)
+            : cutoffUtc.ToUniversalTime();
+
+        await using var conn = await OpenWriteConnectionAsync(ct).ConfigureAwait(false);
+        await using var tx = conn.BeginTransaction(deferred: false);
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """DELETE FROM "Prices" WHERE "UpdatedAt" < $cutoff;""";
+        cmd.Parameters.AddWithValue("$cutoff", normalizedCutoff.ToString("O", CultureInfo.InvariantCulture));
+
+        var deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await tx.CommitAsync(ct).ConfigureAwait(false);
+        return deleted;
+    }
+
+    public async Task<int> ClearAllAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenWriteConnectionAsync(ct).ConfigureAwait(false);
+        int deleted;
+        await using (var tx = conn.BeginTransaction(deferred: false))
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """DELETE FROM "Prices";""";
+            deleted = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+
+        try
+        {
+            await using var checkpoint = conn.CreateCommand();
+            checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+            await checkpoint.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+
+        return deleted;
+    }
+
+    public async Task<CacheAreaStats> GetStatsAsync(CancellationToken ct = default)
+    {
+        await using var conn = await OpenReadConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """SELECT COUNT(*) FROM "Prices";""";
+
+        var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        var rowCount = scalar is null or DBNull ? 0 : Convert.ToInt32(scalar, CultureInfo.InvariantCulture);
+
+        long totalBytes = 0;
+        if (!string.IsNullOrWhiteSpace(_dataSourcePath)
+            && !string.Equals(_dataSourcePath, ":memory:", StringComparison.OrdinalIgnoreCase))
+        {
+            totalBytes += GetFileSizeSafe(_dataSourcePath);
+            totalBytes += GetFileSizeSafe(_dataSourcePath + "-wal");
+            totalBytes += GetFileSizeSafe(_dataSourcePath + "-shm");
+        }
+
+        return new CacheAreaStats(rowCount, totalBytes);
+    }
+
+    private async Task<SqliteConnection> OpenReadConnectionAsync(CancellationToken ct)
+    {
+        var conn = new SqliteConnection(_connectionString);
+        try
+        {
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private async Task<SqliteConnection> OpenWriteConnectionAsync(CancellationToken ct)
     {
         var conn = new SqliteConnection(_connectionString);
         try
         {
             await conn.OpenAsync(ct).ConfigureAwait(false);
             await using var pragma = conn.CreateCommand();
-            pragma.CommandText = ConnectionPragmasSql;
+            pragma.CommandText = WriteConnectionPragmasSql;
             await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             return conn;
         }
@@ -262,5 +361,50 @@ public sealed class PriceRepository : IPriceRepository
             UpdatedAt = updatedAt,
             IsUnavailable = !reader.IsDBNull(6) && reader.GetInt32(6) != 0
         };
+    }
+
+    private static long GetFileSizeSafe(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? info.Length : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_dataSourcePath)
+                && !string.Equals(_dataSourcePath, ":memory:", StringComparison.OrdinalIgnoreCase)
+                && File.Exists(_dataSourcePath))
+            {
+                using (var poolRef = new SqliteConnection(_connectionString))
+                    SqliteConnection.ClearPool(poolRef);
+
+                var unpooledCs = new SqliteConnectionStringBuilder(_connectionString)
+                {
+                    Pooling = false
+                }.ToString();
+
+                using var conn = new SqliteConnection(unpooledCs);
+                conn.Open();
+                using var checkpoint = conn.CreateCommand();
+                checkpoint.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                checkpoint.ExecuteNonQuery();
+            }
+        }
+        catch
+        {
+            // Best-effort WAL checkpoint and pool release on shutdown.
+        }
     }
 }

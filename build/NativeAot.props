@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <!-- Pin RuntimeFrameworkVersion to 10.0.15 so local SDK 10.0.401 does not pull vulnerable ILCompiler 10.0.12 (NU1903). -->
+    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <PublishAot>true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StripSymbols>true</StripSymbols>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>$(MSBuildThisFileDirectory)..\assets\app\siv_icon.ico</ApplicationIcon>
+  </PropertyGroup>
+</Project>

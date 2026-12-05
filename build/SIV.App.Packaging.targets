@@ -1,0 +1,132 @@
+<Project>
+  <UsingTask TaskName="GZipCompressFile" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <SourceFile ParameterType="System.String" Required="true" />
+      <DestinationFile ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var destDir = Path.GetDirectoryName(DestinationFile);
+        if (!string.IsNullOrEmpty(destDir))
+            Directory.CreateDirectory(destDir);
+        var level = Enum.TryParse<CompressionLevel>("SmallestSize", out var smallest)
+            ? smallest
+            : CompressionLevel.Optimal;
+        using (var input = File.OpenRead(SourceFile))
+        using (var output = File.Create(DestinationFile))
+        using (var gzip = new GZipStream(output, level))
+        {
+            input.CopyTo(gzip);
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <PropertyGroup>
+    <_ItemsGameSource>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\dump\cs2\items_game.txt'))</_ItemsGameSource>
+    <_UnusedWinAppSdkPackages>|Microsoft.WindowsAppSDK.ML|Microsoft.WindowsAppSDK.AI|Microsoft.WindowsAppSDK.Widgets|Microsoft.WindowsAppSDK.Search|Microsoft.Windows.AI.MachineLearning|Microsoft.ML.OnnxRuntime.DirectML|Microsoft.ML.OnnxRuntime.Managed|Microsoft.AI.DirectML|System.Numerics.Tensors|</_UnusedWinAppSdkPackages>
+    <_DebugOnlyPublishPackages>|Serilog.Sinks.Console|Serilog.Sinks.Debug|</_DebugOnlyPublishPackages>
+  </PropertyGroup>
+
+  <Target Name="ValidateItemsGameSchemaExists"
+          BeforeTargets="CompressItemsGameSchema">
+    <Error Condition="!Exists('$(_ItemsGameSource)')"
+           Text="Required CS2 schema file '$(_ItemsGameSource)' was not found." />
+  </Target>
+
+  <Target Name="CompressItemsGameSchema"
+          BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish"
+          Inputs="$(_ItemsGameSource)"
+          Outputs="$(IntermediateOutputPath)items_game.txt.gz">
+    <GZipCompressFile SourceFile="$(_ItemsGameSource)" DestinationFile="$(IntermediateOutputPath)items_game.txt.gz" />
+  </Target>
+
+  <Target Name="IncludeCompressedItemsGameSchema"
+          DependsOnTargets="CompressItemsGameSchema"
+          BeforeTargets="AssignTargetPaths;GetCopyToOutputDirectoryItems;ComputeFilesToPublish"
+          Condition="Exists('$(_ItemsGameSource)')">
+    <ItemGroup>
+      <FileWrites Include="$(IntermediateOutputPath)items_game.txt.gz" />
+      <ContentWithTargetPath Include="$(IntermediateOutputPath)items_game.txt.gz"
+                             TargetPath="dump\cs2\items_game.txt.gz"
+                             CopyToOutputDirectory="PreserveNewest"
+                             CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ExcludeUnusedWinAppSdkCopyLocal"
+          AfterTargets="ResolveLockFileCopyLocalFiles"
+          BeforeTargets="_CopyFilesMarkedCopyLocal;ComputeFilesToPublish">
+    <ItemGroup>
+      <_UnusedWinAppSdkCopyLocal Include="@(ReferenceCopyLocalPaths)"
+          Condition="$([System.String]::Copy('$(_UnusedWinAppSdkPackages)').IndexOf('|%(ReferenceCopyLocalPaths.NuGetPackageId)|', StringComparison.OrdinalIgnoreCase)) != '-1' or
+                     ('$(Configuration)' == 'Release' and $([System.String]::Copy('$(_DebugOnlyPublishPackages)').IndexOf('|%(ReferenceCopyLocalPaths.NuGetPackageId)|', StringComparison.OrdinalIgnoreCase)) != '-1')" />
+      <ReferenceCopyLocalPaths Remove="@(_UnusedWinAppSdkCopyLocal)" />
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)"
+          Condition="$([System.String]::Copy('$(_UnusedWinAppSdkPackages)').IndexOf('|%(NativeCopyLocalItems.NuGetPackageId)|', StringComparison.OrdinalIgnoreCase)) != '-1'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ExcludeUnusedWinAppSdkPublishFiles"
+          AfterTargets="ComputeFilesToPublish"
+          BeforeTargets="CopyFilesToPublishDirectory">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+          Condition="$([System.String]::Copy('$(_UnusedWinAppSdkPackages)').IndexOf('|%(ResolvedFileToPublish.NuGetPackageId)|', StringComparison.OrdinalIgnoreCase)) != '-1' or
+                     ('$(Configuration)' == 'Release' and (
+                       $([System.String]::Copy('$(_DebugOnlyPublishPackages)').IndexOf('|%(ResolvedFileToPublish.NuGetPackageId)|', StringComparison.OrdinalIgnoreCase)) != '-1' or
+                       $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Serilog.Sinks.Console.dll', StringComparison.OrdinalIgnoreCase)) or
+                       $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('Serilog.Sinks.Debug.dll', StringComparison.OrdinalIgnoreCase))
+                     )) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('Microsoft.Windows.AI.', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('Microsoft.Windows.Widgets', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('Microsoft.Windows.Search', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').StartsWith('onnxruntime', StringComparison.OrdinalIgnoreCase)) or
+                     $([System.String]::Copy('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)').Equals('DirectML.dll', StringComparison.OrdinalIgnoreCase))" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="CopyAppPriToPublish" AfterTargets="Publish" Condition="Exists('$(OutDir)$(AssemblyName).pri')">
+    <Copy SourceFiles="$(OutDir)$(AssemblyName).pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <UsingTask TaskName="PruneNonEnglishLocaleDirs" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <PublishDirectory ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" />
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Linq" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        if (!Directory.Exists(PublishDirectory))
+            return true;
+        foreach (var dir in Directory.GetDirectories(PublishDirectory))
+        {
+            var name = Path.GetFileName(dir);
+            if (string.Equals(name, "en", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "en-US", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "Assets", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "dump", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "runtimes", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var files = Directory.GetFiles(dir, "*", SearchOption.AllDirectories);
+            if (files.Length > 0 && files.All(f =>
+                f.EndsWith(".mui", StringComparison.OrdinalIgnoreCase) ||
+                f.EndsWith(".resources.dll", StringComparison.OrdinalIgnoreCase)))
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+        }
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="PruneNonEnglishWinAppSdkMuis" AfterTargets="Publish" Condition="Exists('$(PublishDir)')">
+    <PruneNonEnglishLocaleDirs PublishDirectory="$(PublishDir)" />
+  </Target>
+</Project>

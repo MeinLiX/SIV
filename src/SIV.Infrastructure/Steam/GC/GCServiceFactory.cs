@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging;
 using SIV.Application.Interfaces;
 using SIV.Domain.Games;
+using SIV.Infrastructure.Caching;
+using SIV.Infrastructure.Http;
 using SteamKit2;
 
 namespace SIV.Infrastructure.Steam.GC;
@@ -12,6 +14,7 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
     private readonly ILoggerFactory _loggerFactory;
     private readonly IEnumerable<IItemDefinitionProvider> _itemDefs;
     private readonly ISteamMarketRateLimiter? _rateLimiter;
+    private readonly CS2SchemaAssetCache? _schemaAssetCache;
     private readonly List<IGameDefinition> _games;
     private readonly Dictionary<uint, IGCService> _cache = new();
     private readonly object _cacheLock = new();
@@ -25,7 +28,10 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
         IEnumerable<IGameDefinition> games,
         ILoggerFactory loggerFactory,
         IEnumerable<IItemDefinitionProvider> itemDefs,
-        ISteamMarketRateLimiter? rateLimiter = null)
+        ISteamMarketRateLimiter? rateLimiter = null,
+        IAppPaths? paths = null,
+        SivHttpClientFactory? httpFactory = null,
+        ConditionalHttpFileCache? fileCache = null)
     {
         _connection = connection;
         _webSession = webSession;
@@ -33,6 +39,15 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
         _itemDefs = itemDefs;
         _rateLimiter = rateLimiter;
         _games = games.ToList();
+
+        if (paths is not null && httpFactory is not null && fileCache is not null)
+        {
+            _schemaAssetCache = new CS2SchemaAssetCache(
+                paths,
+                httpFactory,
+                fileCache,
+                loggerFactory.CreateLogger<CS2SchemaAssetCache>());
+        }
 
         _connection.Disconnected += OnDisconnected;
     }
@@ -79,7 +94,13 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
 
             IGCService service = game.AppId switch
             {
-                CS2GameDefinition.CS2AppId => new CS2GCService(_connection, _webSession, _loggerFactory.CreateLogger<CS2GCService>(), itemDef, _rateLimiter),
+                CS2GameDefinition.CS2AppId => new CS2GCService(
+                    _connection,
+                    _webSession,
+                    _loggerFactory.CreateLogger<CS2GCService>(),
+                    itemDef,
+                    _rateLimiter,
+                    _schemaAssetCache),
                 _ => throw new NotSupportedException($"Game {game.AppId} is not supported")
             };
 
@@ -98,5 +119,6 @@ public sealed class GCServiceFactory : IGCServiceFactory, IDisposable
 
         _connection.Disconnected -= OnDisconnected;
         ResetAll();
+        _schemaAssetCache?.Dispose();
     }
 }

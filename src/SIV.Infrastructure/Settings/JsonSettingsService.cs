@@ -1,8 +1,9 @@
 using SIV.Application.Interfaces;
+using SIV.Application.Validation;
 using SIV.Domain.Enums;
+using SIV.Infrastructure.Storage;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 
 namespace SIV.Infrastructure.Settings;
 
@@ -27,12 +28,12 @@ internal sealed class SettingsData
     public bool ShowUpdateButton { get; set; } = true;
 }
 
-public sealed partial class JsonSettingsService : ISettingsService, IDisposable
+public sealed class JsonSettingsService : ISettingsService, IDisposable
 {
-    public const string DefaultUpdateRepoUrl = "https://github.com/MeinLiX/SIV";
+    public const string DefaultUpdateRepoUrl = GitHubRepoUrl.DefaultRepoUrl;
 
     private readonly string _filePath;
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _ioLock = new(1, 1);
 
     public int PriceCacheDurationHours { get; set; } = 12;
     public int PriceRequestDelayMs { get; set; } = 2500;
@@ -46,8 +47,13 @@ public sealed partial class JsonSettingsService : ISettingsService, IDisposable
     public OpenLinkIn OpenLinkIn { get; set; } = OpenLinkIn.Browser;
     public bool ShowUpdateButton { get; set; } = true;
 
-    [GeneratedRegex(@"^[A-Za-z0-9._-]+$", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 200)]
-    private static partial Regex GitHubSegmentRegex();
+    public event Action? SettingsChanged;
+
+    public JsonSettingsService(IAppPaths paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        _filePath = paths.SettingsPath;
+    }
 
     public JsonSettingsService(string appDataPath)
     {
@@ -55,117 +61,97 @@ public sealed partial class JsonSettingsService : ISettingsService, IDisposable
     }
 
     public static bool IsValidGitHubRepoUrl(string? url)
-    {
-        if (string.IsNullOrWhiteSpace(url))
-            return false;
-
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri))
-            return false;
-
-        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
-            || !uri.IsDefaultPort
-            || !string.IsNullOrEmpty(uri.UserInfo)
-            || !string.IsNullOrEmpty(uri.Query)
-            || !string.IsNullOrEmpty(uri.Fragment))
-            return false;
-
-        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length != 2)
-            return false;
-
-        var owner = segments[0];
-        var repo = segments[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase)
-            ? segments[1][..^4]
-            : segments[1];
-
-        return !string.IsNullOrEmpty(repo)
-            && owner is not ("." or "..")
-            && repo is not ("." or "..")
-            && GitHubSegmentRegex().IsMatch(owner)
-            && GitHubSegmentRegex().IsMatch(repo);
-    }
+        => GitHubRepoUrl.IsValid(url);
 
     internal static string SanitizeUpdateRepoUrl(string? url)
-        => IsValidGitHubRepoUrl(url) ? url!.Trim() : DefaultUpdateRepoUrl;
+        => GitHubRepoUrl.Sanitize(url, DefaultUpdateRepoUrl);
 
     public async Task SaveAsync()
     {
-        UpdateRepoUrl = SanitizeUpdateRepoUrl(UpdateRepoUrl);
-
-        var data = new SettingsData
-        {
-            PriceCacheDurationHours = PriceCacheDurationHours,
-            PriceRequestDelayMs = PriceRequestDelayMs,
-            PriceMaxConcurrency = PriceMaxConcurrency,
-            PriceMaxConsecutiveFailures = PriceMaxConsecutiveFailures,
-            PriceRetryDelaySeconds = PriceRetryDelaySeconds,
-            UseBulkPriceFeed = UseBulkPriceFeed,
-            Theme = Theme,
-            EnableIconCache = EnableIconCache,
-            UpdateRepoUrl = UpdateRepoUrl,
-            OpenLinkIn = OpenLinkIn,
-            ShowUpdateButton = ShowUpdateButton
-        };
-
-        var json = JsonSerializer.Serialize(data, SettingsJsonContext.Default.SettingsData);
-
-        await _writeLock.WaitAsync().ConfigureAwait(false);
-        string? tmpPath = null;
+        await _ioLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            var dir = Path.GetDirectoryName(_filePath);
-            if (dir is not null) Directory.CreateDirectory(dir);
+            NormalizeValues();
 
-            tmpPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
-            await File.WriteAllTextAsync(tmpPath, json).ConfigureAwait(false);
-            File.Move(tmpPath, _filePath, overwrite: true);
-            tmpPath = null;
+            var data = new SettingsData
+            {
+                PriceCacheDurationHours = PriceCacheDurationHours,
+                PriceRequestDelayMs = PriceRequestDelayMs,
+                PriceMaxConcurrency = PriceMaxConcurrency,
+                PriceMaxConsecutiveFailures = PriceMaxConsecutiveFailures,
+                PriceRetryDelaySeconds = PriceRetryDelaySeconds,
+                UseBulkPriceFeed = UseBulkPriceFeed,
+                Theme = Theme,
+                EnableIconCache = EnableIconCache,
+                UpdateRepoUrl = UpdateRepoUrl,
+                OpenLinkIn = OpenLinkIn,
+                ShowUpdateButton = ShowUpdateButton
+            };
+
+            var json = JsonSerializer.Serialize(data, SettingsJsonContext.Default.SettingsData);
+            await AtomicFileWriter.WriteAllTextAsync(_filePath, json).ConfigureAwait(false);
         }
         finally
         {
-            if (tmpPath is not null)
-            {
-                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
-            }
-            _writeLock.Release();
+            _ioLock.Release();
         }
+
+        NotifySettingsChanged();
     }
 
     public void Load()
     {
-        if (!File.Exists(_filePath)) return;
-
+        _ioLock.Wait();
         try
         {
-            var json = File.ReadAllText(_filePath);
-            ApplyJson(json);
+            if (!File.Exists(_filePath))
+                return;
+
+            try
+            {
+                var json = File.ReadAllText(_filePath);
+                ApplyJson(json);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                TryBackupCorruptFile();
+            }
         }
-        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        finally
         {
-            TryBackupCorruptFile();
+            _ioLock.Release();
         }
     }
 
     public async Task LoadAsync()
     {
-        if (!File.Exists(_filePath)) return;
-
+        await _ioLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            var json = await File.ReadAllTextAsync(_filePath).ConfigureAwait(false);
-            ApplyJson(json);
+            if (!File.Exists(_filePath))
+                return;
+
+            try
+            {
+                var json = await File.ReadAllTextAsync(_filePath).ConfigureAwait(false);
+                ApplyJson(json);
+            }
+            catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                TryBackupCorruptFile();
+            }
         }
-        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
+        finally
         {
-            TryBackupCorruptFile();
+            _ioLock.Release();
         }
     }
 
     private void ApplyJson(string json)
     {
         var data = JsonSerializer.Deserialize(json, SettingsJsonContext.Default.SettingsData);
-        if (data is null) return;
+        if (data is null)
+            return;
 
         PriceCacheDurationHours = data.PriceCacheDurationHours;
         PriceRequestDelayMs = data.PriceRequestDelayMs;
@@ -175,9 +161,23 @@ public sealed partial class JsonSettingsService : ISettingsService, IDisposable
         UseBulkPriceFeed = data.UseBulkPriceFeed;
         Theme = data.Theme;
         EnableIconCache = data.EnableIconCache;
-        UpdateRepoUrl = SanitizeUpdateRepoUrl(data.UpdateRepoUrl);
+        UpdateRepoUrl = data.UpdateRepoUrl;
         OpenLinkIn = data.OpenLinkIn;
         ShowUpdateButton = data.ShowUpdateButton;
+
+        NormalizeValues();
+    }
+
+    private void NormalizeValues()
+    {
+        PriceCacheDurationHours = Math.Clamp(PriceCacheDurationHours, 1, 168);
+        PriceRequestDelayMs = Math.Clamp(PriceRequestDelayMs, 200, 30000);
+        PriceMaxConcurrency = Math.Clamp(PriceMaxConcurrency, 1, 16);
+        PriceMaxConsecutiveFailures = Math.Clamp(PriceMaxConsecutiveFailures, 1, 20);
+        PriceRetryDelaySeconds = Math.Clamp(PriceRetryDelaySeconds, 1, 120);
+        Theme = Enum.IsDefined(Theme) ? Theme : AppTheme.Dark;
+        OpenLinkIn = Enum.IsDefined(OpenLinkIn) ? OpenLinkIn : OpenLinkIn.Browser;
+        UpdateRepoUrl = SanitizeUpdateRepoUrl(UpdateRepoUrl);
     }
 
     private void TryBackupCorruptFile()
@@ -194,8 +194,27 @@ public sealed partial class JsonSettingsService : ISettingsService, IDisposable
         }
     }
 
+    private void NotifySettingsChanged()
+    {
+        var handlers = SettingsChanged;
+        if (handlers is null)
+            return;
+
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action)handler)();
+            }
+            catch
+            {
+                // Never let a subscriber exception block remaining subscribers or fail SaveAsync().
+            }
+        }
+    }
+
     public void Dispose()
     {
-        _writeLock.Dispose();
+        _ioLock.Dispose();
     }
 }

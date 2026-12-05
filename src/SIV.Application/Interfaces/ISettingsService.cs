@@ -15,6 +15,13 @@ public interface ISettingsService
     string UpdateRepoUrl { get; set; }
     OpenLinkIn OpenLinkIn { get; set; }
     bool ShowUpdateButton { get; set; }
+
+    event Action? SettingsChanged
+    {
+        add { }
+        remove { }
+    }
+
     Task SaveAsync();
     Task LoadAsync();
 }

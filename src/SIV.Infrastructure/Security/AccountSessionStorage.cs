@@ -1,5 +1,6 @@
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
+using SIV.Infrastructure.Storage;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -25,15 +26,29 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
     private readonly SemaphoreSlim _lock = new(1, 1);
 
     public AccountSessionStorage()
-        : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SIV"))
+        : this(new AppDataPaths())
+    {
+    }
+
+    public AccountSessionStorage(IAppPaths paths)
+        : this(
+            (paths ?? throw new ArgumentNullException(nameof(paths))).AccountsManifestPath,
+            paths.TokensDir,
+            paths.RootDir)
     {
     }
 
     internal AccountSessionStorage(string basePath)
+        : this(Path.Combine(basePath, "accounts.json"), Path.Combine(basePath, "tokens"), basePath)
     {
-        _manifestPath = Path.Combine(basePath, "accounts.json");
-        _tokensPath = Path.Combine(basePath, "tokens");
+    }
+
+    private AccountSessionStorage(string manifestPath, string tokensPath, string basePath)
+    {
+        _manifestPath = manifestPath;
+        _tokensPath = tokensPath;
         EnsureSecureTokensDirectory(_tokensPath);
+        AtomicFileWriter.CleanupStaleTempFiles(_tokensPath);
         CleanupLegacyKeysDirectory(basePath);
     }
 
@@ -59,18 +74,27 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
             var accounts = await LoadManifestAsync().ConfigureAwait(false);
 
             accounts.RemoveAll(a => a.AccountName.Equals(account.AccountName, StringComparison.OrdinalIgnoreCase));
-
             accounts.Add(account);
 
-            if (accounts.Count > MaxAccounts)
+            List<string>? evictedAccountNames = null;
+            while (accounts.Count > MaxAccounts)
             {
                 var oldest = accounts.OrderBy(a => a.LastLogin).First();
                 accounts.Remove(oldest);
-                DeleteTokenFile(oldest.AccountName);
+                evictedAccountNames ??= [];
+                evictedAccountNames.Add(oldest.AccountName);
             }
 
-            await SaveManifestAsync(accounts).ConfigureAwait(false);
+            // Persist the encrypted token before updating the manifest so a DPAPI/disk failure
+            // cannot leave an account listed in accounts.json without its backing token file.
             await SaveTokenAsync(account.AccountName, refreshToken).ConfigureAwait(false);
+            await SaveManifestAsync(accounts).ConfigureAwait(false);
+
+            if (evictedAccountNames is not null)
+            {
+                foreach (var evictedName in evictedAccountNames)
+                    DeleteTokenFile(evictedName);
+            }
         }
         finally
         {
@@ -140,19 +164,15 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
 
     private async Task SaveManifestAsync(List<SavedAccount> accounts)
     {
-        var dir = Path.GetDirectoryName(_manifestPath);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
-
         var json = JsonSerializer.Serialize(accounts, AccountStorageJsonContext.Default.ListSavedAccount);
-        await WriteAllTextAtomicAsync(_manifestPath, json).ConfigureAwait(false);
+        await AtomicFileWriter.WriteAllTextAsync(_manifestPath, json).ConfigureAwait(false);
     }
 
     private async Task SaveTokenAsync(string accountName, string refreshToken)
     {
         EnsureSecureTokensDirectory(_tokensPath);
         var encrypted = ProtectToken(refreshToken);
-        await WriteAllBytesAtomicAsync(GetTokenPath(accountName), encrypted).ConfigureAwait(false);
+        await AtomicFileWriter.WriteAllBytesAsync(GetTokenPath(accountName), encrypted).ConfigureAwait(false);
     }
 
     internal static byte[] ProtectToken(string refreshToken)
@@ -205,7 +225,8 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
 
         try
         {
-            var currentUser = WindowsIdentity.GetCurrent().User;
+            using var identity = WindowsIdentity.GetCurrent();
+            var currentUser = identity.User;
             if (currentUser is null)
                 return;
 
@@ -242,51 +263,9 @@ public sealed class AccountSessionStorage : IAccountSessionStorage, IDisposable
         }
     }
 
-    private static async Task WriteAllTextAtomicAsync(string path, string content)
-    {
-        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(tempPath, content).ConfigureAwait(false);
-            File.Move(tempPath, path, overwrite: true);
-        }
-        catch
-        {
-            TryDeleteFile(tempPath);
-            throw;
-        }
-    }
-
-    private static async Task WriteAllBytesAtomicAsync(string path, byte[] bytes)
-    {
-        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllBytesAsync(tempPath, bytes).ConfigureAwait(false);
-            File.Move(tempPath, path, overwrite: true);
-        }
-        catch
-        {
-            TryDeleteFile(tempPath);
-            throw;
-        }
-    }
-
     private void DeleteTokenFile(string accountName)
     {
-        TryDeleteFile(GetTokenPath(accountName));
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch
-        {
-        }
+        AtomicFileWriter.TryDeleteFile(GetTokenPath(accountName));
     }
 
     private string GetTokenPath(string accountName) =>

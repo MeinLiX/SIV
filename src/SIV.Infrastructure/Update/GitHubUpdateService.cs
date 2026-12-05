@@ -1,24 +1,22 @@
 using Microsoft.Extensions.Logging;
 using SIV.Application.DTOs;
 using SIV.Application.Interfaces;
+using SIV.Application.Validation;
+using SIV.Infrastructure.Http;
 using System.Diagnostics;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace SIV.Infrastructure.Update;
 
-public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
+public sealed class GitHubUpdateService : IUpdateService, IDisposable
 {
-    private const string DefaultRepoUrl = "https://github.com/MeinLiX/SIV";
-    private const string FallbackRuntimeIdentifier = "win-x64";
-    private const int MaxRedirects = 5;
+    private const string UpdateCheckerUserAgent = "SIV-UpdateChecker/2.0";
+    private const int MaxRedirects = ValidatedRedirectSender.DefaultMaxRedirects;
     private const int MaxApiResponseBytes = 2 * 1024 * 1024; // 2 MB
     private const int MaxChecksumsResponseBytes = 64 * 1024; // 64 KB
-    private const string ChecksumsAssetName = "SHA256SUMS.txt";
 
     private static readonly HashSet<string> AllowedUpdateHosts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -29,18 +27,26 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
         "github-releases.githubusercontent.com"
     };
 
+    private sealed record CachedReleaseCheck(string ApiUrl, string ETag, UpdateInfo? Result);
+
     private readonly HttpClient _http;
     private readonly bool _ownsHttpClient;
     private readonly ISettingsService _settings;
     private readonly ILogger<GitHubUpdateService> _logger;
+    private volatile CachedReleaseCheck? _lastCheck;
 
     public GitHubUpdateService(ISettingsService settings, ILogger<GitHubUpdateService> logger)
         : this(CreateDedicatedHttpClient(), ownsHttpClient: true, settings, logger)
     {
     }
 
+    public GitHubUpdateService(SivHttpClientFactory httpFactory, ISettingsService settings, ILogger<GitHubUpdateService> logger)
+        : this((httpFactory ?? throw new ArgumentNullException(nameof(httpFactory))).NoRedirectClient, ownsHttpClient: false, settings, logger)
+    {
+    }
+
     public GitHubUpdateService(HttpClient http, ISettingsService settings, ILogger<GitHubUpdateService> logger)
-        : this(http, ownsHttpClient: false, settings, logger)
+        : this(http ?? throw new ArgumentNullException(nameof(http)), ownsHttpClient: false, settings, logger)
     {
     }
 
@@ -50,9 +56,6 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
         _ownsHttpClient = ownsHttpClient;
         _settings = settings;
         _logger = logger;
-
-        if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
-            _http.DefaultRequestHeaders.UserAgent.ParseAdd("SIV-UpdateChecker/2.0");
     }
 
     public async Task<UpdateInfo?> CheckForUpdateAsync(CancellationToken ct = default)
@@ -63,7 +66,7 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
             _logger.LogInformation("Checking for updates. Current version: {Version}", currentVersion);
 
             var repoUrl = string.IsNullOrWhiteSpace(_settings.UpdateRepoUrl)
-                ? DefaultRepoUrl
+                ? GitHubRepoUrl.DefaultRepoUrl
                 : _settings.UpdateRepoUrl;
 
             if (!TryParseGitHubRepoUrl(repoUrl, out var owner, out var repo))
@@ -73,19 +76,39 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
             }
 
             var apiUrl = $"https://api.github.com/repos/{owner}/{repo}/releases/latest";
+            var previousCheck = _lastCheck;
+            var cachedEtag = previousCheck is not null
+                && string.Equals(previousCheck.ApiUrl, apiUrl, StringComparison.OrdinalIgnoreCase)
+                ? previousCheck.ETag
+                : null;
 
             using var response = await SendWithValidatedRedirectsAsync(
                 apiUrl,
                 acceptHeader: "application/vnd.github+json",
+                ifNoneMatch: cachedEtag,
                 ct).ConfigureAwait(false);
 
-            if (response is null || !response.IsSuccessStatusCode)
+            if (response is null)
             {
-                _logger.LogWarning("GitHub API returned {Status}", response?.StatusCode);
+                _logger.LogWarning("GitHub API request was blocked or returned no response");
                 return null;
             }
 
-            var json = await ReadStringWithLimitAsync(response.Content, MaxApiResponseBytes, ct).ConfigureAwait(false);
+            if (response.StatusCode == HttpStatusCode.NotModified && cachedEtag is not null && previousCheck is not null)
+            {
+                _logger.LogDebug("GitHub releases API returned 304 Not Modified for {ApiUrl}", apiUrl);
+                return previousCheck.Result;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("GitHub API returned {Status}", response.StatusCode);
+                return null;
+            }
+
+            var responseEtag = response.Headers.ETag?.ToString();
+            var json = await BoundedHttpReader.TryReadStringAsync(response.Content, MaxApiResponseBytes, ct)
+                .ConfigureAwait(false);
             if (json is null)
             {
                 _logger.LogWarning("GitHub API response exceeded {MaxBytes} byte limit", MaxApiResponseBytes);
@@ -95,10 +118,16 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
-            var tagName = root.GetProperty("tag_name").GetString()?.TrimStart('v') ?? "0.0.0";
+            if (!root.TryGetProperty("tag_name", out var tagProp))
+            {
+                _logger.LogWarning("GitHub release payload missing tag_name");
+                return null;
+            }
+
+            var tagName = tagProp.GetString()?.TrimStart('v', 'V') ?? "0.0.0";
             var releaseNotes = root.TryGetProperty("body", out var bodyProp)
-                ? bodyProp.GetString() ?? ""
-                : "";
+                ? bodyProp.GetString() ?? string.Empty
+                : string.Empty;
 
             if (!TryCompareSemVer(tagName, currentVersion, out var comparison))
             {
@@ -109,6 +138,7 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
             if (comparison <= 0)
             {
                 _logger.LogInformation("App is up to date (remote: {Remote})", tagName);
+                UpdateCachedCheck(apiUrl, responseEtag, result: null);
                 return null;
             }
 
@@ -124,7 +154,7 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
                 return null;
             }
 
-            var selectedAsset = SelectReleaseAsset(assets, preferredDeploymentType, runtimeIdentifier);
+            var selectedAsset = GitHubReleaseParser.SelectReleaseAsset(assets, preferredDeploymentType, runtimeIdentifier, _logger);
             if (selectedAsset is null)
             {
                 _logger.LogWarning(
@@ -143,10 +173,12 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
                 return null;
             }
 
-            var assetName = selectedAsset.Value.GetProperty("name").GetString() ?? "<unknown>";
+            var assetName = selectedAsset.Value.TryGetProperty("name", out var assetNameProp)
+                ? assetNameProp.GetString() ?? "<unknown>"
+                : "<unknown>";
             _logger.LogInformation("Selected update asset: {AssetName}", assetName);
 
-            var expectedHash = GetExpectedHash(selectedAsset.Value);
+            var expectedHash = GitHubReleaseParser.GetExpectedHash(selectedAsset.Value, _logger);
             if (!IsValidSha256Hex(expectedHash))
             {
                 expectedHash = await TryFetchHashFromChecksumsAssetAsync(assets, assetName, ct).ConfigureAwait(false)
@@ -159,7 +191,9 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
                 return null;
             }
 
-            return new UpdateInfo(tagName, currentVersion, downloadUrl!, expectedHash, releaseNotes);
+            var updateInfo = new UpdateInfo(tagName, currentVersion, downloadUrl!, expectedHash, releaseNotes);
+            UpdateCachedCheck(apiUrl, responseEtag, updateInfo);
+            return updateInfo;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -216,46 +250,13 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
         startInfo.ArgumentList.Add("--expected-hash");
         startInfo.ArgumentList.Add(update.ExpectedHash);
 
-        Process.Start(startInfo);
+        using var process = Process.Start(startInfo);
+        if (process is null)
+            _logger.LogError("Failed to start updater process at {Path}", updaterPath);
     }
 
     internal static bool TryParseGitHubRepoUrl(string? repoUrl, out string owner, out string repo)
-    {
-        owner = string.Empty;
-        repo = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(repoUrl))
-            return false;
-
-        if (!Uri.TryCreate(repoUrl.Trim(), UriKind.Absolute, out var uri))
-            return false;
-
-        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase)
-            || !uri.IsDefaultPort
-            || !string.IsNullOrEmpty(uri.UserInfo)
-            || !string.IsNullOrEmpty(uri.Query)
-            || !string.IsNullOrEmpty(uri.Fragment))
-        {
-            return false;
-        }
-
-        var segments = uri.AbsolutePath.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segments.Length != 2)
-            return false;
-
-        var rawOwner = segments[0];
-        var rawRepo = segments[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase)
-            ? segments[1][..^4]
-            : segments[1];
-
-        if (!IsSafeGitHubSegment(rawOwner) || !IsSafeGitHubSegment(rawRepo))
-            return false;
-
-        owner = rawOwner;
-        repo = rawRepo;
-        return true;
-    }
+        => GitHubRepoUrl.TryParse(repoUrl, out owner, out repo);
 
     internal static bool IsAllowedUpdateUrl(string? url, out Uri? parsedUri)
     {
@@ -279,128 +280,66 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
     }
 
     internal static bool IsValidSha256Hex(string? hash)
+        => GitHubReleaseParser.IsValidSha256Hex(hash);
+
+    internal static string? ParseSha256SumsForAsset(string checksumsText, string assetName)
+        => GitHubReleaseParser.ParseSha256SumsForAsset(checksumsText, assetName);
+
+    internal static string GetRuntimeIdentifier(Architecture architecture)
+        => GitHubReleaseParser.GetRuntimeIdentifier(architecture);
+
+    internal static bool TryCompareSemVer(string remote, string local, out int comparison)
+        => SemVer.TryCompare(remote, local, out comparison);
+
+    private void UpdateCachedCheck(string apiUrl, string? etag, UpdateInfo? result)
     {
-        if (string.IsNullOrWhiteSpace(hash) || hash.Length != 64)
-            return false;
-
-        foreach (var c in hash)
-        {
-            if (!Uri.IsHexDigit(c))
-                return false;
-        }
-
-        return true;
+        if (!string.IsNullOrWhiteSpace(etag))
+            _lastCheck = new CachedReleaseCheck(apiUrl, etag, result);
     }
 
-    private static bool IsSafeGitHubSegment(string segment)
-    {
-        if (string.IsNullOrEmpty(segment)
-            || segment == "."
-            || segment == ".."
-            || segment.Contains("..", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return GitHubSegmentRegex().IsMatch(segment);
-    }
-
-    [GeneratedRegex(@"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$", RegexOptions.CultureInvariant, matchTimeoutMilliseconds: 200)]
-    private static partial Regex GitHubSegmentRegex();
-
-    private async Task<HttpResponseMessage?> SendWithValidatedRedirectsAsync(
+    private Task<HttpResponseMessage?> SendWithValidatedRedirectsAsync(
         string initialUrl,
         string? acceptHeader,
+        string? ifNoneMatch,
         CancellationToken ct)
     {
-        if (!IsAllowedUpdateUrl(initialUrl, out var currentUri) || currentUri is null)
-            return null;
+        var needsPerRequestUserAgent = _http.DefaultRequestHeaders.UserAgent.Count == 0;
 
-        for (var hop = 0; hop <= MaxRedirects; hop++)
-        {
-            using var request = new HttpRequestMessage(HttpMethod.Get, currentUri);
-            if (!string.IsNullOrEmpty(acceptHeader))
-                request.Headers.Accept.ParseAdd(acceptHeader);
-
-            var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-
-            if (!IsRedirectStatusCode(response.StatusCode))
-                return response;
-
-            var location = response.Headers.Location;
-            response.Dispose();
-
-            if (location is null || hop == MaxRedirects)
+        return ValidatedRedirectSender.SendGetAsync(
+            _http,
+            initialUrl,
+            static url => IsAllowedUpdateUrl(url, out var uri) ? uri : null,
+            request =>
             {
-                _logger.LogWarning("Rejected update redirect (missing location or max hops exceeded)");
-                return null;
-            }
+                if (needsPerRequestUserAgent)
+                    request.Headers.UserAgent.ParseAdd(UpdateCheckerUserAgent);
 
-            var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
-            if (!IsAllowedUpdateUrl(nextUri.AbsoluteUri, out var validatedNext) || validatedNext is null)
-            {
-                _logger.LogWarning("Blocked update redirect to untrusted host or non-HTTPS URI");
-                return null;
-            }
+                if (!string.IsNullOrEmpty(acceptHeader))
+                    request.Headers.Accept.ParseAdd(acceptHeader);
 
-            currentUri = validatedNext;
-        }
-
-        return null;
-    }
-
-    private static bool IsRedirectStatusCode(HttpStatusCode statusCode) =>
-        statusCode is HttpStatusCode.MovedPermanently
-            or HttpStatusCode.Found
-            or HttpStatusCode.SeeOther
-            or HttpStatusCode.TemporaryRedirect
-            or HttpStatusCode.PermanentRedirect;
-
-    private static async Task<string?> ReadStringWithLimitAsync(HttpContent content, int maxBytes, CancellationToken ct)
-    {
-        if (content.Headers.ContentLength is { } len && len > maxBytes)
-            return null;
-
-        await using var stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var ms = new MemoryStream();
-        var buffer = new byte[16384];
-        var totalRead = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
-        {
-            totalRead += read;
-            if (totalRead > maxBytes)
-                return null;
-
-            ms.Write(buffer, 0, read);
-        }
-
-        return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                if (!string.IsNullOrWhiteSpace(ifNoneMatch))
+                    request.Headers.TryAddWithoutValidation("If-None-Match", ifNoneMatch);
+            },
+            maxRedirects: MaxRedirects,
+            logger: _logger,
+            ct: ct);
     }
 
     private async Task<string?> TryFetchHashFromChecksumsAssetAsync(JsonElement assets, string targetAssetName, CancellationToken ct)
     {
-        string? checksumsUrl = null;
-        foreach (var asset in assets.EnumerateArray())
-        {
-            var name = asset.TryGetProperty("name", out var n) ? n.GetString() : null;
-            if (string.Equals(name, ChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
-            {
-                checksumsUrl = asset.TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
-                break;
-            }
-        }
-
+        var checksumsUrl = GitHubReleaseParser.FindChecksumsAssetUrl(assets);
         if (!IsAllowedUpdateUrl(checksumsUrl, out _))
             return null;
 
-        using var response = await SendWithValidatedRedirectsAsync(checksumsUrl!, acceptHeader: "text/plain", ct)
-            .ConfigureAwait(false);
+        using var response = await SendWithValidatedRedirectsAsync(
+            checksumsUrl!,
+            acceptHeader: "text/plain",
+            ifNoneMatch: null,
+            ct).ConfigureAwait(false);
         if (response is null || !response.IsSuccessStatusCode)
             return null;
 
-        var content = await ReadStringWithLimitAsync(response.Content, MaxChecksumsResponseBytes, ct)
+        var content = await BoundedHttpReader.TryReadStringAsync(response.Content, MaxChecksumsResponseBytes, ct)
             .ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(content))
             return null;
@@ -408,222 +347,18 @@ public sealed partial class GitHubUpdateService : IUpdateService, IDisposable
         return ParseSha256SumsForAsset(content, targetAssetName);
     }
 
-    internal static string? ParseSha256SumsForAsset(string checksumsText, string assetName)
-    {
-        foreach (var rawLine in checksumsText.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var line = rawLine.Trim();
-            if (line.Length == 0 || line.StartsWith('#'))
-                continue;
-
-            var sepIdx = line.IndexOfAny([' ', '\t']);
-            if (sepIdx <= 0)
-                continue;
-
-            var hash = line[..sepIdx].Trim();
-            var filePart = line[(sepIdx + 1)..].Trim().TrimStart('*');
-            var fileName = Path.GetFileName(filePart.Replace('\\', '/'));
-
-            if (string.Equals(fileName, assetName, StringComparison.OrdinalIgnoreCase) && IsValidSha256Hex(hash))
-                return hash.ToLowerInvariant();
-        }
-
-        return null;
-    }
-
     private static HttpClient CreateDedicatedHttpClient()
-    {
-        var handler = new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            UseCookies = false,
-            AutomaticDecompression = DecompressionMethods.All,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10)
-        };
-
-        var client = new HttpClient(handler, disposeHandler: true)
-        {
-            Timeout = TimeSpan.FromSeconds(30)
-        };
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("SIV-UpdateChecker/2.0");
-        return client;
-    }
+        => SivHttpClientFactory.CreateClient(
+            allowAutoRedirect: false,
+            userAgent: UpdateCheckerUserAgent,
+            timeout: TimeSpan.FromSeconds(30),
+            maxConnectionsPerServer: 2,
+            preferHttp2: false);
 
     public void Dispose()
     {
         if (_ownsHttpClient)
             _http.Dispose();
-    }
-
-    internal static string GetRuntimeIdentifier(Architecture architecture) => architecture switch
-    {
-        Architecture.Arm64 => "win-arm64",
-        Architecture.X86 => "win-x86",
-        _ => FallbackRuntimeIdentifier
-    };
-
-    internal static bool TryCompareSemVer(string remote, string local, out int comparison)
-    {
-        comparison = 0;
-        if (!TryParseSemVer(remote, out var r) || !TryParseSemVer(local, out var l))
-            return false;
-
-        comparison = r.CompareTo(l);
-        return true;
-    }
-
-    private static bool TryParseSemVer(string value, out SemVer parsed)
-    {
-        parsed = default;
-        if (string.IsNullOrWhiteSpace(value))
-            return false;
-
-        var trimmed = value.Trim().TrimStart('v', 'V');
-        var plusIdx = trimmed.IndexOf('+');
-        if (plusIdx >= 0)
-            trimmed = trimmed[..plusIdx];
-
-        string? prerelease = null;
-        var dashIdx = trimmed.IndexOf('-');
-        if (dashIdx >= 0)
-        {
-            prerelease = trimmed[(dashIdx + 1)..];
-            trimmed = trimmed[..dashIdx];
-        }
-
-        if (!Version.TryParse(trimmed, out var core))
-            return false;
-
-        parsed = new SemVer(
-            core.Major,
-            Math.Max(0, core.Minor),
-            Math.Max(0, core.Build),
-            Math.Max(0, core.Revision),
-            string.IsNullOrWhiteSpace(prerelease) ? null : prerelease);
-        return true;
-    }
-
-    private readonly record struct SemVer(int Major, int Minor, int Patch, int Revision, string? Prerelease) : IComparable<SemVer>
-    {
-        public int CompareTo(SemVer other)
-        {
-            var cmp = Major.CompareTo(other.Major);
-            if (cmp != 0) return cmp;
-            cmp = Minor.CompareTo(other.Minor);
-            if (cmp != 0) return cmp;
-            cmp = Patch.CompareTo(other.Patch);
-            if (cmp != 0) return cmp;
-            cmp = Revision.CompareTo(other.Revision);
-            if (cmp != 0) return cmp;
-
-            if (Prerelease is null && other.Prerelease is null) return 0;
-            if (Prerelease is null) return 1;       // 1.0.0 > 1.0.0-beta
-            if (other.Prerelease is null) return -1; // 1.0.0-beta < 1.0.0
-
-            var aParts = Prerelease.Split('.');
-            var bParts = other.Prerelease.Split('.');
-            var minLen = Math.Min(aParts.Length, bParts.Length);
-            for (var i = 0; i < minLen; i++)
-            {
-                var aNum = int.TryParse(aParts[i], out var ai);
-                var bNum = int.TryParse(bParts[i], out var bi);
-
-                if (aNum && bNum)
-                    cmp = ai.CompareTo(bi);
-                else if (aNum != bNum)
-                    cmp = aNum ? -1 : 1; // SemVer 2.0: numeric identifiers have lower precedence than non-numeric
-                else
-                    cmp = string.CompareOrdinal(aParts[i], bParts[i]);
-
-                if (cmp != 0) return cmp;
-            }
-
-            return aParts.Length.CompareTo(bParts.Length);
-        }
-    }
-
-    private JsonElement? SelectReleaseAsset(JsonElement assets, string preferredDeploymentType, string runtimeIdentifier)
-    {
-        var allZips = assets
-            .EnumerateArray()
-            .Where(asset =>
-            {
-                var name = asset.TryGetProperty("name", out var n) ? n.GetString() ?? string.Empty : string.Empty;
-                return name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
-            })
-            .ToList();
-
-        var candidates = allZips
-            .Where(asset =>
-            {
-                var name = asset.GetProperty("name").GetString() ?? string.Empty;
-                return name.Contains(runtimeIdentifier, StringComparison.OrdinalIgnoreCase);
-            })
-            .ToList();
-
-        // On Windows ARM64, fall back to win-x64 assets when no native win-arm64 package is published.
-        if (candidates.Count == 0 && !runtimeIdentifier.Equals(FallbackRuntimeIdentifier, StringComparison.OrdinalIgnoreCase))
-        {
-            candidates = allZips
-                .Where(asset =>
-                {
-                    var name = asset.GetProperty("name").GetString() ?? string.Empty;
-                    return name.Contains(FallbackRuntimeIdentifier, StringComparison.OrdinalIgnoreCase);
-                })
-                .ToList();
-
-            if (candidates.Count > 0)
-            {
-                _logger.LogInformation(
-                    "No {RuntimeIdentifier} release asset found. Falling back to {FallbackRid}.",
-                    runtimeIdentifier,
-                    FallbackRuntimeIdentifier);
-            }
-        }
-
-        if (candidates.Count == 0)
-            return null;
-
-        var preferred = candidates.FirstOrDefault(asset =>
-        {
-            var name = asset.GetProperty("name").GetString() ?? "";
-            return name.Contains(preferredDeploymentType, StringComparison.OrdinalIgnoreCase);
-        });
-
-        if (preferred.ValueKind != JsonValueKind.Undefined)
-            return preferred;
-
-        var selfContainedFallback = candidates.FirstOrDefault(asset =>
-        {
-            var name = asset.GetProperty("name").GetString() ?? "";
-            return name.Contains("self-contained", StringComparison.OrdinalIgnoreCase);
-        });
-
-        if (selfContainedFallback.ValueKind != JsonValueKind.Undefined)
-        {
-            _logger.LogInformation(
-                "Preferred deployment type {DeploymentType} is not available. Falling back to self-contained asset.",
-                preferredDeploymentType);
-            return selfContainedFallback;
-        }
-
-        return candidates[0];
-    }
-
-    private string GetExpectedHash(JsonElement asset)
-    {
-        if (asset.TryGetProperty("digest", out var digest))
-        {
-            var hash = digest.GetString() ?? "";
-            const string prefix = "sha256:";
-            return hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
-                ? hash[prefix.Length..]
-                : hash;
-        }
-
-        var assetName = asset.GetProperty("name").GetString() ?? "<unknown>";
-        _logger.LogWarning("No digest found in release asset {AssetName}", assetName);
-        return string.Empty;
     }
 
     private static string GetCurrentVersion()

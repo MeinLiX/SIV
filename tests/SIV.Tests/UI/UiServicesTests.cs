@@ -296,7 +296,7 @@ public class UiServicesTests
             prefetchScopeId: "test:prefetch",
             getAppId: () => 730,
             onHoverPriceResolved: r => resolvedHover.Enqueue(r),
-            hoverDwellMs: 40);
+            hoverDwellMs: 100);
 
         coordinator.UpdateVisibleMarketNames(["Skin A", "Skin B"], ["Skin B", "Skin C"]);
         Assert.True(itemA.IsPriceLoading);
@@ -315,7 +315,7 @@ public class UiServicesTests
         // Cancelled hover before dwell fires zero requests
         coordinator.RequestHoverPrice(itemC);
         coordinator.CancelHoverPrice();
-        await Task.Delay(80);
+        await Task.Delay(150);
         Assert.Empty(pricing.PriorityRequests);
 
         // Hover past dwell fires Immediate request and invokes callback

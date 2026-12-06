@@ -64,7 +64,7 @@ public sealed class PriceRepository : IPriceRepository, IDisposable
     {
         using (var pragma = conn.CreateCommand())
         {
-            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
+            pragma.CommandText = "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
             pragma.ExecuteNonQuery();
         }
 

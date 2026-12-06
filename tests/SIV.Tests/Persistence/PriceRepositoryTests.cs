@@ -23,6 +23,7 @@ public sealed class PriceRepositoryTests : IDisposable
 
     public void Dispose()
     {
+        _repository.Dispose();
         SqliteConnection.ClearAllPools();
         if (Directory.Exists(_tempDir))
             Directory.Delete(_tempDir, recursive: true);
@@ -139,8 +140,11 @@ public sealed class PriceRepositoryTests : IDisposable
     {
         var legacyDbPath = Path.Combine(_tempDir, "legacy.db");
 
-        // Simulate a legacy EF Core SQLite database lacking RequestUrl and IsUnavailable columns
-        await using (var rawConn = new SqliteConnection($"Data Source={legacyDbPath}"))
+        // Simulate a legacy EF Core SQLite database lacking RequestUrl and IsUnavailable columns.
+        // Pooling=False ensures rawConn closes cleanly before migration and checkConn reads fresh
+        // on-disk header state instead of reusing rawConn's cached pre-migration pager journal mode.
+        var unpooledConnectionString = $"Data Source={legacyDbPath};Pooling=False";
+        await using (var rawConn = new SqliteConnection(unpooledConnectionString))
         {
             await rawConn.OpenAsync();
             await using var create = rawConn.CreateCommand();
@@ -159,10 +163,10 @@ public sealed class PriceRepositoryTests : IDisposable
             await create.ExecuteNonQueryAsync();
         }
 
-        var legacyRepo = new PriceRepository(legacyDbPath);
+        using var legacyRepo = new PriceRepository(legacyDbPath);
         legacyRepo.Initialize();
 
-        await using (var checkConn = new SqliteConnection($"Data Source={legacyDbPath}"))
+        await using (var checkConn = new SqliteConnection(unpooledConnectionString))
         {
             await checkConn.OpenAsync();
             await using var journalCmd = checkConn.CreateCommand();
